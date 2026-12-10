@@ -1,0 +1,378 @@
+package com.mikemcjay.remotedroid.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.mikemcjay.remotedroid.MainActivity
+import com.mikemcjay.remotedroid.R
+import com.mikemcjay.remotedroid.aap.AapClient
+import com.mikemcjay.remotedroid.data.AapStatus
+import com.mikemcjay.remotedroid.data.ConnectionMode
+import com.mikemcjay.remotedroid.data.PipelineStatus
+import com.mikemcjay.remotedroid.data.RelayStatus
+import com.mikemcjay.remotedroid.data.StreamConfig
+import com.mikemcjay.remotedroid.data.StreamSourceMode
+import com.mikemcjay.remotedroid.server.BrowserTouchEvent
+import com.mikemcjay.remotedroid.server.NetworkUtils
+import com.mikemcjay.remotedroid.server.RelayClient
+import com.mikemcjay.remotedroid.server.StreamHub
+import com.mikemcjay.remotedroid.server.TestStreamGenerator
+import com.mikemcjay.remotedroid.server.TlsCertificateManager
+import com.mikemcjay.remotedroid.server.WebServer
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+class StreamingForegroundService : Service() {
+
+    companion object {
+        private const val TAG = "StreamingFgService"
+        private const val CHANNEL_ID = "remotedroid_streaming"
+        private const val NOTIFICATION_ID = 1001
+
+        const val ACTION_START = "com.mikemcjay.remotedroid.START_STREAM"
+        const val ACTION_STOP = "com.mikemcjay.remotedroid.STOP_STREAM"
+
+        fun start(context: Context) {
+            val intent = Intent(context, StreamingForegroundService::class.java).apply {
+                action = ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, StreamingForegroundService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val streamHub = StreamHub()
+    private lateinit var certManager: TlsCertificateManager
+    private lateinit var webServer: WebServer
+    private lateinit var relayClient: RelayClient
+    private lateinit var aapClient: AapClient
+    private lateinit var testGenerator: TestStreamGenerator
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private val touchCounter = AtomicLong(0L)
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        certManager = TlsCertificateManager(applicationContext)
+        testGenerator = TestStreamGenerator(streamHub)
+        aapClient = AapClient(
+            streamHub = streamHub,
+            onStatusChanged = { aapStatus, msg ->
+                RemoteDroidRuntime.updateState {
+                    it.copy(aapStatus = aapStatus, statusMessage = msg)
+                }
+            },
+            onTouchCountIncrement = {
+                val count = touchCounter.incrementAndGet()
+                RemoteDroidRuntime.updateState { it.copy(touchEventsReceived = count) }
+            }
+        )
+
+        webServer = WebServer(
+            context = applicationContext,
+            streamHub = streamHub,
+            certManager = certManager,
+            onTouchEvent = ::handleBrowserTouch
+        )
+
+        relayClient = RelayClient(
+            streamHub = streamHub,
+            onTouchEvent = ::handleBrowserTouch,
+            onRelayStatusChanged = { relayStatus, err ->
+                RemoteDroidRuntime.updateState {
+                    it.copy(
+                        relayStatus = relayStatus,
+                        lastError = err ?: it.lastError
+                    )
+                }
+            }
+        )
+
+        observeMetrics()
+    }
+
+    private fun handleBrowserTouch(touchEvent: BrowserTouchEvent) {
+        val cfg = RemoteDroidRuntime.config.value
+        if (cfg.sourceMode == StreamSourceMode.ANDROID_AUTO) {
+            aapClient.sendTouch(touchEvent)
+        } else {
+            testGenerator.onTouch(touchEvent)
+            val count = touchCounter.incrementAndGet()
+            RemoteDroidRuntime.updateState { it.copy(touchEventsReceived = count) }
+        }
+    }
+
+    private fun observeMetrics() {
+        scope.launch {
+            streamHub.clientCount.collect { clients ->
+                RemoteDroidRuntime.updateState { it.copy(connectedClients = clients) }
+            }
+        }
+        scope.launch {
+            streamHub.framesSent.collect { frames ->
+                RemoteDroidRuntime.updateState { it.copy(framesSent = frames) }
+            }
+        }
+        scope.launch {
+            LocalVpnService.isRunning.collect { vpnRunning ->
+                RemoteDroidRuntime.updateState { it.copy(vpnActive = vpnRunning) }
+            }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopPipeline()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
+            ACTION_START, null -> {
+                startForeground(NOTIFICATION_ID, buildNotification("Starting RemoteDroid stream..."))
+                startPipeline(RemoteDroidRuntime.config.value)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startPipeline(config: StreamConfig) {
+        stopPipelineComponentsOnly()
+        touchCounter.set(0L)
+        streamHub.clearVideoCache()
+
+        RemoteDroidRuntime.updateState {
+            it.copy(
+                serviceStatus = PipelineStatus.STARTING,
+                statusMessage = "Starting HTTPS/WSS server...",
+                lastError = null
+            )
+        }
+
+        acquireWakeLock()
+
+        val addresses = NetworkUtils.discoverLocalIpv4Addresses()
+        val ipList = addresses.map { it.ipAddress }
+        val preferredIp = addresses.firstOrNull()?.ipAddress ?: config.vpnVirtualAddress
+
+        val startLocal = config.connectionMode == ConnectionMode.LOCAL_HOTSPOT ||
+            config.connectionMode == ConnectionMode.BOTH
+        val startRelay = config.connectionMode == ConnectionMode.DOMAIN_RELAY ||
+            config.connectionMode == ConnectionMode.BOTH
+
+        if (startLocal && config.enableLocalVpn) {
+            if (VpnService.prepare(this) == null) {
+                val vpnIntent = Intent(this, LocalVpnService::class.java).apply {
+                    action = LocalVpnService.ACTION_START
+                    putExtra(LocalVpnService.EXTRA_VIRTUAL_IP, config.vpnVirtualAddress)
+                    putExtra(LocalVpnService.EXTRA_DOMAIN, config.customDomain)
+                    putExtra(LocalVpnService.EXTRA_TARGET_IP, preferredIp)
+                }
+                startService(vpnIntent)
+            } else {
+                RemoteDroidRuntime.updateState {
+                    it.copy(
+                        lastError = "Local VPN permission not active (another VPN like NordVPN may be running). Disconnect other VPNs and restart stream."
+                    )
+                }
+            }
+        }
+
+        scope.launch(Dispatchers.IO) {
+            try {
+                if (startLocal) {
+                    webServer.start(config, ipList)
+                }
+                if (startRelay) {
+                    relayClient.start(scope, config)
+                }
+
+                val primaryUrl = if (startLocal) "https://$preferredIp:${config.serverPort}" else ""
+                val httpPort = if (config.serverPort == 8080) 8081 else 8080
+                val vpnUrl = if (startLocal && config.enableLocalVpn) "https://${config.vpnVirtualAddress}:${config.serverPort}" else ""
+                val httpTestUrl = if (startLocal) {
+                    if (config.enableLocalVpn) "http://${config.vpnVirtualAddress}:$httpPort" else "http://$preferredIp:$httpPort"
+                } else ""
+                val domainUrl = if (startLocal) "https://${config.customDomain}:${config.serverPort}" else ""
+                val relayBrowserUrl = if (startRelay && config.relayBaseUrl.isNotBlank()) {
+                    RelayClient.buildBrowserUrl(config.relayBaseUrl, config.relayRoomId)
+                } else ""
+
+                val displayUrl = relayBrowserUrl.ifBlank { vpnUrl.ifBlank { primaryUrl } }
+
+                RemoteDroidRuntime.updateState {
+                    it.copy(
+                        serviceStatus = PipelineStatus.RUNNING,
+                        serverActive = startLocal,
+                        hotspotIps = ipList,
+                        primaryUrl = primaryUrl,
+                        vpnUrl = vpnUrl,
+                        httpTestUrl = httpTestUrl,
+                        domainUrl = domainUrl,
+                        relayBrowserUrl = relayBrowserUrl,
+                        statusMessage = if (displayUrl.isNotBlank()) "Streaming ready: $displayUrl" else "Streaming active"
+                    )
+                }
+                updateNotification("Open $displayUrl in Tesla browser")
+
+                when (config.sourceMode) {
+                    StreamSourceMode.ANDROID_AUTO -> {
+                        aapClient.start(scope, config)
+                    }
+                    StreamSourceMode.SYNTHETIC_TEST -> {
+                        RemoteDroidRuntime.updateState {
+                            it.copy(aapStatus = AapStatus.TEST_STREAM)
+                        }
+                        testGenerator.start(scope, config)
+                    }
+                }
+
+                // Periodically refresh hotspot IPs in case hotspot was toggled after start
+                while (isActive && RemoteDroidRuntime.connectionState.value.serviceStatus == PipelineStatus.RUNNING) {
+                    delay(4000)
+                    if (startLocal) {
+                        val refreshed = NetworkUtils.discoverLocalIpv4Addresses()
+                        val refreshedIps = refreshed.map { it.ipAddress }
+                        val best = refreshed.firstOrNull()?.ipAddress ?: config.vpnVirtualAddress
+                        RemoteDroidRuntime.updateState {
+                            it.copy(
+                                hotspotIps = refreshedIps,
+                                primaryUrl = "https://$best:${config.serverPort}"
+                            )
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to start streaming pipeline", e)
+                RemoteDroidRuntime.updateState {
+                    it.copy(
+                        serviceStatus = PipelineStatus.ERROR,
+                        serverActive = false,
+                        statusMessage = "Failed to start server",
+                        lastError = e.message ?: e.javaClass.simpleName
+                    )
+                }
+            }
+        }
+    }
+
+    private fun stopPipelineComponentsOnly() {
+        aapClient.stop()
+        testGenerator.stop()
+        relayClient.stop()
+        webServer.stop()
+    }
+
+    private fun stopPipeline() {
+        stopPipelineComponentsOnly()
+        startService(Intent(this, LocalVpnService::class.java).apply {
+            action = LocalVpnService.ACTION_STOP
+        })
+        releaseWakeLock()
+        RemoteDroidRuntime.updateState {
+            it.copy(
+                serviceStatus = PipelineStatus.STOPPED,
+                aapStatus = AapStatus.DISCONNECTED,
+                relayStatus = RelayStatus.DISABLED,
+                serverActive = false,
+                vpnActive = false,
+                connectedClients = 0,
+                statusMessage = "Stopped"
+            )
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteDroid::StreamWakeLock").apply {
+            acquire(6 * 60 * 60 * 1000L)
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {}
+        wakeLock = null
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "RemoteDroid Streaming",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Active Android Auto to Tesla browser streaming session"
+            }
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(contentText: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, StreamingForegroundService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("RemoteDroid")
+            .setContentText(contentText)
+            .setOngoing(true)
+            .setContentIntent(openIntent)
+            .addAction(0, "Stop", stopIntent)
+            .build()
+    }
+
+    private fun updateNotification(contentText: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIFICATION_ID, buildNotification(contentText))
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        stopPipeline()
+        scope.cancel()
+        super.onDestroy()
+    }
+}

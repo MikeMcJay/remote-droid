@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>RemoteDroid — Android Auto</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div id="app">
+        <canvas id="video-canvas"></canvas>
+
+        <div id="hud" class="hud visible">
+            <div class="hud-left">
+                <span id="status-dot" class="dot disconnected"></span>
+                <span id="status-text">Connecting...</span>
+            </div>
+            <div class="hud-right">
+                <span id="stats-text" class="stats"></span>
+                <button id="btn-fullscreen" class="hud-btn" title="Toggle Fullscreen">Fullscreen</button>
+                <button id="btn-reconnect" class="hud-btn" title="Reconnect Stream">Reconnect</button>
+            </div>
+        </div>
+
+        <div id="overlay" class="overlay">
+            <div class="card">
+                <div class="spinner" id="overlay-spinner"></div>
+                <h1 id="overlay-title">RemoteDroid</h1>
+                <p id="overlay-message">Connecting to Android Auto stream...</p>
+                <p id="overlay-hint" class="hint">Make sure your phone hotspot is active and Android Auto Head Unit Server is running.</p>
+                <button id="btn-overlay-retry" class="primary-btn" style="display: none;">Retry Connection</button>
+            </div>
+        </div>
+    </div>
+
+    <script src="decoder.js"></script>
+    <script src="input.js"></script>
+    <script>
+        (function () {
+            const canvas = document.getElementById("video-canvas");
+            const overlay = document.getElementById("overlay");
+            const overlayTitle = document.getElementById("overlay-title");
+            const overlayMsg = document.getElementById("overlay-message");
+            const overlaySpinner = document.getElementById("overlay-spinner");
+            const retryBtn = document.getElementById("btn-overlay-retry");
+            const hud = document.getElementById("hud");
+            const statusDot = document.getElementById("status-dot");
+            const statusText = document.getElementById("status-text");
+            const statsText = document.getElementById("stats-text");
+            const btnFullscreen = document.getElementById("btn-fullscreen");
+            const btnReconnect = document.getElementById("btn-reconnect");
+
+            let ws = null;
+            let hudTimer = null;
+            let pingTimer = null;
+            let lastRttMs = null;
+
+            const decoder = new window.RemoteDroidDecoder(canvas, {
+                onReady: function (width, height) {
+                    overlay.classList.add("hidden");
+                    setStatus("connected", "Streaming " + width + "x" + height);
+                    scheduleHudHide();
+                },
+                onError: function (msg) {
+                    showOverlay("Decoder Error", msg, true);
+                    setStatus("error", "Decoder Error");
+                },
+                onStats: function (fps, queueSize) {
+                    const rttPart = lastRttMs !== null ? " | " + lastRttMs + "ms" : "";
+                    statsText.textContent = fps + " fps" + rttPart + (queueSize > 0 ? " | q:" + queueSize : "");
+                }
+            });
+
+            const inputHandler = new window.RemoteDroidInput(canvas, function (packet) {
+                if (ws && ws.readyState === WebSocket.OPEN) {
+                    ws.send(packet);
+                }
+            });
+
+            function setStatus(state, text) {
+                statusDot.className = "dot " + state;
+                statusText.textContent = text;
+            }
+
+            function showOverlay(title, message, showRetry) {
+                overlayTitle.textContent = title;
+                overlayMsg.textContent = message;
+                overlaySpinner.style.display = showRetry ? "none" : "block";
+                retryBtn.style.display = showRetry ? "inline-block" : "none";
+                overlay.classList.remove("hidden");
+            }
+
+            function scheduleHudHide() {
+                clearTimeout(hudTimer);
+                hud.classList.add("visible");
+                hudTimer = setTimeout(function () {
+                    if (overlay.classList.contains("hidden")) {
+                        hud.classList.remove("visible");
+                    }
+                }, 4000);
+            }
+
+            // Reveal HUD briefly when tapping top bar area
+            window.addEventListener("pointerdown", function (e) {
+                if (e.clientY < 56) {
+                    scheduleHudHide();
+                }
+            });
+
+            btnFullscreen.addEventListener("click", function () {
+                if (!document.fullscreenElement) {
+                    document.documentElement.requestFullscreen().catch(function () {});
+                } else {
+                    document.exitFullscreen().catch(function () {});
+                }
+            });
+
+            btnReconnect.addEventListener("click", connect);
+            retryBtn.addEventListener("click", connect);
+
+            function sendPing() {
+                if (!ws || ws.readyState !== WebSocket.OPEN) return;
+                const buf = new ArrayBuffer(9);
+                const view = new DataView(buf);
+                view.setUint8(0, 0x12);
+                view.setFloat64(1, performance.now(), false);
+                ws.send(buf);
+            }
+
+            function connect() {
+                if (!("VideoDecoder" in window)) {
+                    showOverlay(
+                        "HTTPS Required for WebCodecs",
+                        "Connected over HTTP! Chromium requires HTTPS (Secure Context) to enable H.264 VideoDecoder. Switch to HTTPS (:8443) or plug in your domain certificate.",
+                        true
+                    );
+                    retryBtn.textContent = "Switch to HTTPS (:8443)";
+                    retryBtn.onclick = function () {
+                        location.href = "https://" + location.hostname + ":8443/";
+                    };
+                    setStatus("error", "Needs HTTPS");
+                    return;
+                }
+
+                if (ws) {
+                    try { ws.close(); } catch (_) {}
+                    ws = null;
+                }
+                clearInterval(pingTimer);
+                decoder.reset();
+
+                const proto = location.protocol === "https:" ? "wss:" : "ws:";
+                const params = new URLSearchParams(location.search);
+                const room = params.get("room") || "default";
+                const url = proto + "//" + location.host + "/ws?room=" + encodeURIComponent(room);
+                setStatus("connecting", "Connecting...");
+                showOverlay("RemoteDroid", "Connecting to " + location.host + "...", false);
+
+                ws = new WebSocket(url);
+                ws.binaryType = "arraybuffer";
+
+                ws.onopen = function () {
+                    setStatus("connecting", "Waiting for Android Auto video...");
+                    showOverlay("Connected", "Waiting for Android Auto video stream...", false);
+                    // Report viewport dimensions to server
+                    const viewportMsg = JSON.stringify({
+                        type: "viewport",
+                        width: window.innerWidth,
+                        height: window.innerHeight,
+                        dpr: window.devicePixelRatio || 1
+                    });
+                    ws.send(viewportMsg);
+                    pingTimer = setInterval(sendPing, 2000);
+                };
+
+                ws.onmessage = function (event) {
+                    if (!(event.data instanceof ArrayBuffer)) return;
+                    const data = new Uint8Array(event.data);
+                    if (data.length < 1) return;
+
+                    const msgType = data[0];
+                    if (msgType === 0x01) {
+                        // Metadata JSON
+                        const text = new TextDecoder().decode(data.subarray(1));
+                        try {
+                            const cfg = JSON.parse(text);
+                            decoder.setStreamConfig(cfg.width || 1280, cfg.height || 720);
+                            inputHandler.setTargetResolution(cfg.width || 1280, cfg.height || 720);
+                        } catch (err) {
+                            console.warn("Invalid config message", err);
+                        }
+                    } else if (msgType === 0x02) {
+                        // Video H.264 Annex-B frame: [0x02][8-byte uint64 BE timestamp us][NALUs...]
+                        if (data.length <= 9) return;
+                        const view = new DataView(event.data, 1, 8);
+                        const hi = view.getUint32(0, false);
+                        const lo = view.getUint32(4, false);
+                        const timestampUs = hi * 4294967296 + lo;
+                        decoder.feedAnnexB(data.subarray(9), timestampUs);
+                    } else if (msgType === 0x04) {
+                        // Status JSON
+                        const text = new TextDecoder().decode(data.subarray(1));
+                        try {
+                            const status = JSON.parse(text);
+                            if (status.message) {
+                                statusText.textContent = status.message;
+                                if (!overlay.classList.contains("hidden")) {
+                                    overlayMsg.textContent = status.message;
+                                }
+                            }
+                        } catch (_) {}
+                    } else if (msgType === 0x12 && data.length >= 9) {
+                        const view = new DataView(event.data, 1, 8);
+                        const sentAt = view.getFloat64(0, false);
+                        lastRttMs = Math.max(0, Math.round(performance.now() - sentAt));
+                    }
+                };
+
+                ws.onclose = function () {
+                    clearInterval(pingTimer);
+                    setStatus("disconnected", "Disconnected");
+                    showOverlay("Disconnected", "Stream connection closed.", true);
+                };
+
+                ws.onerror = function () {
+                    setStatus("error", "Connection Error");
+                };
+            }
+
+            connect();
+        })();
+    </script>
+</body>
+</html>

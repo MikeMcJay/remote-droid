@@ -1,0 +1,225 @@
+syntax = "proto2";
+
+package com.mikemcjay.remotedroid.aap.proto;
+
+option java_package = "com.mikemcjay.remotedroid.aap.proto";
+option java_outer_classname = "AapProtos";
+option optimize_for = LITE_RUNTIME;
+
+// ---- Control Channel (Channel 0) ----
+
+message AuthCompleteIndication {
+  required int32 status = 1;
+}
+
+message ServiceDiscoveryRequest {
+  optional bytes small_icon = 1;
+  optional bytes medium_icon = 2;
+  optional bytes large_icon = 3;
+  optional string label_text = 4;
+  optional string device_name = 5;
+}
+
+message ServiceDiscoveryResponse {
+  repeated ChannelDescriptor channels = 1;
+  optional string head_unit_name = 2;
+  optional string car_model = 3;
+  optional string car_year = 4;
+  optional string car_serial = 5;
+  optional bool left_hand_drive_vehicle = 6;
+  optional string headunit_manufacturer = 7;
+  optional string headunit_model = 8;
+  optional string sw_build = 9;
+  optional string sw_version = 10;
+  optional bool can_play_native_media_during_vr = 11;
+  optional int32 session_configuration = 13;
+}
+
+message ChannelDescriptor {
+  required uint32 channel_id = 1;
+  optional SensorChannel sensor_channel = 2;
+  optional AVChannel av_channel = 3;
+  optional InputChannel input_channel = 4;
+}
+
+message SensorChannel {
+  repeated Sensor sensors = 1;
+}
+
+message Sensor {
+  required int32 sensor_type = 1;
+}
+
+message AVChannel {
+  required int32 stream_type = 1; // 1 = AUDIO, 3 = VIDEO
+  optional int32 audio_type = 2;  // 1 = SPEECH, 2 = SYSTEM, 3 = MEDIA
+  repeated AudioConfig audio_configs = 3;
+  repeated VideoConfig video_configs = 4;
+  optional bool available_while_in_call = 5;
+  optional int32 display_type = 7; // 0 = MAIN
+}
+
+message AudioConfig {
+  required uint32 sample_rate = 1;
+  required uint32 bit_depth = 2;
+  required uint32 channel_count = 3;
+}
+
+message VideoConfig {
+  required int32 video_resolution = 1; // 1=800x480, 2=1280x720, 3=1920x1080
+  required int32 video_fps = 2;        // 1=60fps, 2=30fps
+  required uint32 margin_width = 3;
+  required uint32 margin_height = 4;
+  required uint32 dpi = 5;
+  optional uint32 additional_depth = 6;
+}
+
+message InputChannel {
+  repeated int32 supported_keycodes = 1;
+  repeated TouchConfig touch_screen_config = 2;
+}
+
+message TouchConfig {
+  required uint32 width = 1;
+  required uint32 height = 2;
+  optional int32 type = 3; // 1 = CAPACITIVE
+}
+
+message ChannelOpenRequest {
+  required int32 priority = 1;
+  required int32 channel_id = 2;
+}
+
+message ChannelOpenResponse {
+  required int32 status = 1; // 0 = OK
+}
+
+message PingRequest {
+  required int64 timestamp = 1;
+}
+
+message PingResponse {
+  required int64 timestamp = 1;
+}
+
+message NavigationFocusRequest {
+  required int32 type = 1;
+}
+
+message NavigationFocusResponse {
+  required int32 type = 1; // 2 = NAVIGATING
+}
+
+message AudioFocusRequest {
+  required int32 type = 1; // 1=GAIN, 2=GAIN_TRANSIENT, 3=GAIN_TRANSIENT_MAY_DUCK, 4=RELEASE
+}
+
+message AudioFocusResponse {
+  required int32 state = 1; // 1=GAIN, 2=GAIN_TRANSIENT, 3=GUIDANCE_ONLY, 6=LOSS
+  optional bool unsolicited = 2;
+}
+
+message ByeByeRequest {
+  required int32 reason = 1;
+}
+
+message ByeByeResponse {
+  required int32 reason = 1;
+}
+
+// ---- AV / Media Channel ----
+
+message AVChannelSetupRequest {
+  required uint32 config_index = 1;
+}
+
+message AVChannelSetupResponse {
+  required int32 media_status = 1; // 2 = READY
+  required uint32 max_unacked = 2;
+  repeated uint32 configs = 3;
+}
+
+message AVChannelStartIndication {
+  required int32 session = 1;
+  required uint32 config = 2;
+}
+
+message AVMediaAckIndication {
+  required int32 session = 1;
+  required uint32 value = 2;
+}
+
+message VideoFocusRequest {
+  optional int32 disp_index = 1;
+  required int32 focus_mode = 2; // 1=FOCUSED, 2=UNFOCUSED
+  required int32 focus_reason = 3;
+}
+
+message VideoFocusIndication {
+  required int32 focus_mode = 1; // 1=FOCUSED, 2=UNFOCUSED
+  required bool unrequested = 2;
+}
+
+// ---- Input Channel ----
+
+message InputEventIndication {
+  required uint64 timestamp = 1;
+  optional int32 disp_channel = 2;
+  optional TouchEvent touch_event = 3;
+  optional ButtonEvents button_event = 4;
+}
+
+message TouchEvent {
+  repeated Pointer pointer_data = 1;
+  optional uint32 action_index = 2;
+  required int32 action = 3; // 0=DOWN, 1=UP, 2=MOVE, 5=POINTER_DOWN, 6=POINTER_UP
+}
+
+message Pointer {
+  required uint32 x = 1;
+  required uint32 y = 2;
+  required uint32 pointer_id = 3;
+}
+
+message ButtonEvents {
+  repeated ButtonEvent button_events = 1;
+}
+
+message ButtonEvent {
+  required uint32 scan_code = 1;
+  required bool is_pressed = 2;
+  required uint32 meta_state = 3;
+  optional bool long_press = 4;
+}
+
+message BindingRequest {
+  repeated int32 scan_codes = 1;
+}
+
+message BindingResponse {
+  required int32 status = 1; // 0 = OK
+}
+
+// ---- Sensor Channel ----
+
+message SensorStartRequest {
+  required int32 sensor_type = 1;
+  required int64 refresh_interval = 2;
+}
+
+message SensorStartResponse {
+  required int32 status = 1; // 0 = OK
+}
+
+message SensorEventIndication {
+  repeated NightModeData night_mode_data = 10;
+  repeated DrivingStatusData driving_status_data = 13;
+}
+
+message NightModeData {
+  required bool is_night = 1;
+}
+
+message DrivingStatusData {
+  required int32 status = 1; // 0 = UNRESTRICTED
+}

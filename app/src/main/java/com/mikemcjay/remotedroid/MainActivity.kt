@@ -1,0 +1,162 @@
+package com.mikemcjay.remotedroid
+
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
+import android.net.VpnService
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import com.mikemcjay.remotedroid.data.ConnectionMode
+import com.mikemcjay.remotedroid.data.PipelineStatus
+import com.mikemcjay.remotedroid.service.RemoteDroidRuntime
+import com.mikemcjay.remotedroid.service.StreamingForegroundService
+import com.mikemcjay.remotedroid.ui.DashboardScreen
+import com.mikemcjay.remotedroid.ui.SettingsScreen
+import com.mikemcjay.remotedroid.ui.SetupGuideScreen
+import com.mikemcjay.remotedroid.ui.theme.RemoteDroidTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            RemoteDroidTheme {
+                RemoteDroidApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun RemoteDroidApp() {
+    val context = LocalContext.current
+    val config by RemoteDroidRuntime.config.collectAsState()
+    val state by RemoteDroidRuntime.connectionState.collectAsState()
+    var selectedTab by remember { mutableIntStateOf(0) }
+
+    val vpnLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            StreamingForegroundService.start(context)
+        } else {
+            // Fall back to direct hotspot server without VPN if user declines VPN prompt
+            RemoteDroidRuntime.updateConfig { it.copy(enableLocalVpn = false) }
+            StreamingForegroundService.start(context)
+        }
+    }
+
+    val startPipelineWithPermissions: () -> Unit = {
+        val needsVpn = config.enableLocalVpn && config.connectionMode != ConnectionMode.DOMAIN_RELAY
+        if (needsVpn) {
+            val vpnIntent = VpnService.prepare(context)
+            if (vpnIntent != null) {
+                vpnLauncher.launch(vpnIntent)
+            } else {
+                StreamingForegroundService.start(context)
+            }
+        } else {
+            StreamingForegroundService.start(context)
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        startPipelineWithPermissions()
+    }
+
+    val onStartClicked: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startPipelineWithPermissions()
+        }
+    }
+
+    val isRunning = state.serviceStatus == PipelineStatus.RUNNING ||
+        state.serviceStatus == PipelineStatus.STARTING
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("RemoteDroid") }
+            )
+        },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.Dashboard, contentDescription = "Dashboard") },
+                    label = { Text("Dashboard") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = "Guide") },
+                    label = { Text("Setup Guide") }
+                )
+            }
+        }
+    ) { innerPadding ->
+        when (selectedTab) {
+            0 -> DashboardScreen(
+                config = config,
+                state = state,
+                onSelectSourceMode = { mode ->
+                    RemoteDroidRuntime.updateConfig { it.copy(sourceMode = mode) }
+                },
+                onSelectConnectionMode = { mode ->
+                    RemoteDroidRuntime.updateConfig { it.copy(connectionMode = mode) }
+                },
+                onStartClick = onStartClicked,
+                onStopClick = { StreamingForegroundService.stop(context) },
+                modifier = Modifier.padding(innerPadding)
+            )
+            1 -> SettingsScreen(
+                config = config,
+                lockedWhileRunning = isRunning,
+                onUpdateConfig = { transform -> RemoteDroidRuntime.updateConfig(transform) },
+                modifier = Modifier.padding(innerPadding)
+            )
+            else -> SetupGuideScreen(modifier = Modifier.padding(innerPadding))
+        }
+    }
+}

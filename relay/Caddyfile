@@ -1,0 +1,4 @@
+# Replace stream.yourdomain.com with the domain you purchased
+stream.yourdomain.com {
+    reverse_proxy relay:8080
+}
