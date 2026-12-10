@@ -32,7 +32,8 @@ class RelayClient(
     companion object {
         private const val TAG = "RelayClient"
         private const val SUBSCRIBER_ID = "relay-uplink"
-        private const val MAX_QUEUE_BYTES = 2L * 1024L * 1024L
+        private const val DELTA_DROP_QUEUE_BYTES = 256L * 1024L
+        private const val HARD_DROP_QUEUE_BYTES = 1024L * 1024L
 
         fun buildIngestWsUrl(baseUrl: String, roomId: String, secret: String): String {
             val trimmed = baseUrl.trim().trimEnd('/')
@@ -67,7 +68,7 @@ class RelayClient(
     }
 
     private val client = OkHttpClient.Builder()
-        .pingInterval(15, TimeUnit.SECONDS)
+        .pingInterval(30, TimeUnit.SECONDS)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
@@ -116,11 +117,17 @@ class RelayClient(
                 senderJob = scope.launch(Dispatchers.IO) {
                     try {
                         for (packet in outbound) {
-                            val isVideoDelta = packet.isNotEmpty() &&
-                                packet[0] == StreamHub.MSG_TYPE_VIDEO &&
-                                !StreamHub.containsIdrOrConfigNalu(packet.copyOfRange(9, packet.size))
-                            if (isVideoDelta && webSocket.queueSize() > MAX_QUEUE_BYTES) {
-                                continue
+                            val queued = webSocket.queueSize()
+                            if (packet.isNotEmpty() && packet[0] == StreamHub.MSG_TYPE_VIDEO && packet.size > 9) {
+                                val annexB = packet.copyOfRange(9, packet.size)
+                                val isConfig = StreamHub.containsCodecConfigNalu(annexB)
+                                val isImportant = StreamHub.containsIdrOrConfigNalu(annexB)
+                                if (!isImportant && queued > DELTA_DROP_QUEUE_BYTES) {
+                                    continue
+                                }
+                                if (!isConfig && queued > HARD_DROP_QUEUE_BYTES) {
+                                    continue
+                                }
                             }
                             webSocket.send(packet.toByteString())
                         }

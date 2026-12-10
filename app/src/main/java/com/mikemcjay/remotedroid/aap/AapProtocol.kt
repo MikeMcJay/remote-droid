@@ -16,6 +16,10 @@ object AapProtocol {
     const val CH_SENSOR = 1
     const val CH_VIDEO = 2
     const val CH_INPUT = 3
+    const val CH_AUDIO_MEDIA = 4
+    const val CH_AUDIO_GUIDANCE = 5
+    const val CH_AUDIO_SYSTEM = 6
+    const val CH_AUDIO_INPUT = 7
 
     // Frame Flags
     const val FLAG_FIRST = 0x01
@@ -51,6 +55,8 @@ object AapProtocol {
     const val MSG_AV_STOP_INDICATION = 0x8002
     const val MSG_AV_SETUP_RESPONSE = 0x8003
     const val MSG_AV_MEDIA_ACK = 0x8004
+    const val MSG_AV_INPUT_OPEN_REQUEST = 0x8005
+    const val MSG_AV_INPUT_OPEN_RESPONSE = 0x8006
     const val MSG_VIDEO_FOCUS_REQUEST = 0x8007
     const val MSG_VIDEO_FOCUS_INDICATION = 0x8008
 
@@ -188,28 +194,26 @@ object AapProtocol {
         tls: AapTlsTransport?
     ) {
         val fullPayload = prependMessageId(messageId, body)
-        val wirePayload = if ((baseFlags and FLAG_ENCRYPTED) != 0 && tls != null) {
-            tls.encrypt(fullPayload)
-        } else {
-            fullPayload
-        }
+        synchronized(output) {
+            val wirePayload = if ((baseFlags and FLAG_ENCRYPTED) != 0 && tls != null) {
+                tls.encrypt(fullPayload)
+            } else {
+                fullPayload
+            }
 
-        if (wirePayload.size <= MAX_FRAME_PAYLOAD) {
-            val frameBytes = encodeFrame(
-                channelId = channelId,
-                flags = baseFlags or FLAG_BULK,
-                payloadChunk = wirePayload
-            )
-            synchronized(output) {
+            if (wirePayload.size <= MAX_FRAME_PAYLOAD) {
+                val frameBytes = encodeFrame(
+                    channelId = channelId,
+                    flags = baseFlags or FLAG_BULK,
+                    payloadChunk = wirePayload
+                )
                 output.write(frameBytes)
                 output.flush()
+                return
             }
-            return
-        }
 
-        var offset = 0
-        val total = wirePayload.size
-        synchronized(output) {
+            var offset = 0
+            val total = wirePayload.size
             while (offset < total) {
                 val end = minOf(offset + MAX_FRAME_PAYLOAD, total)
                 val chunk = wirePayload.copyOfRange(offset, end)

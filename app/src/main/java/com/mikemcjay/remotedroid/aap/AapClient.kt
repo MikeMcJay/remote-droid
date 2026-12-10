@@ -12,6 +12,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,6 +47,7 @@ class AapClient(
 
     @Volatile
     private var activeVideoSession = 0
+    private val activeAudioSessions = HashMap<Int, Int>()
 
     @Volatile
     private var activeConfig: StreamConfig = StreamConfig()
@@ -67,10 +69,12 @@ class AapClient(
                 } catch (e: Exception) {
                     if (!isActive) break
                     Log.w(TAG, "AAP session ended: ${e.message}")
-                    onStatusChanged(
-                        AapStatus.ERROR,
+                    val uiMsg = if (e is SocketTimeoutException) {
+                        "Head Unit Server (:5277) timed out — restart Head Unit Server in Android Auto settings"
+                    } else {
                         "Waiting for Head Unit Server on :5277 (${e.message ?: "connection failed"})"
-                    )
+                    }
+                    onStatusChanged(AapStatus.ERROR, uiMsg)
                     streamHub.updateStatus("Waiting for Android Auto Head Unit Server (:5277)...", false)
                 } finally {
                     closeSocket()
@@ -86,10 +90,19 @@ class AapClient(
         onStatusChanged(AapStatus.CONNECTING, "Connecting to Android Auto on 127.0.0.1:5277...")
         streamHub.updateStatus("Connecting to Android Auto Head Unit Server...", false)
 
+        // Prepare TLS context before touching :5277 so an unreadable/bad .p12 never wedges AA.
+        val tlsTransport = AapTlsTransport(
+            useCustomCert = config.useCustomAapCert,
+            customPkcs12Path = config.aapPkcs12Path,
+            customPkcs12Password = config.aapPkcs12Password
+        )
+
         val sock = Socket()
         sock.tcpNoDelay = true
         sock.connect(InetSocketAddress(HU_HOST, HU_PORT), 3000)
+        sock.soTimeout = 5000
         socket = sock
+        Log.i(TAG, "Connected to $HU_HOST:$HU_PORT")
 
         val input: InputStream = BufferedInputStream(sock.getInputStream(), 65536)
         val out: OutputStream = BufferedOutputStream(sock.getOutputStream(), 65536)
@@ -113,10 +126,10 @@ class AapClient(
         if (versionMsg.messageId != AapProtocol.MSG_VERSION_RESPONSE) {
             error("Expected VERSION_RESPONSE, got 0x${versionMsg.messageId.toString(16)}")
         }
+        Log.i(TAG, "AAP version response received (${versionMsg.body.size} bytes)")
 
         // 2. Encapsulated TLS Handshake
         onStatusChanged(AapStatus.HANDSHAKING, "Performing AAP TLS handshake...")
-        val tlsTransport = AapTlsTransport()
         tls = tlsTransport
 
         var step = tlsTransport.stepHandshake(null)
@@ -148,6 +161,7 @@ class AapClient(
                 )
             }
         }
+        Log.i(TAG, "AAP TLS handshake complete")
 
         // 3. AuthComplete
         val authComplete = AapProtos.AuthCompleteIndication.newBuilder()
@@ -162,6 +176,7 @@ class AapClient(
             body = authComplete,
             tls = null
         )
+        Log.i(TAG, "Sent AUTH_COMPLETE, waiting for Service Discovery")
 
         onStatusChanged(AapStatus.HANDSHAKING, "Waiting for Service Discovery...")
 
@@ -195,6 +210,10 @@ class AapClient(
             AapProtocol.CH_SENSOR -> handleSensorMessage(msg, out, tls, config)
             AapProtocol.CH_VIDEO -> handleVideoMessage(msg, out, tls)
             AapProtocol.CH_INPUT -> handleInputMessage(msg, out, tls)
+            AapProtocol.CH_AUDIO_MEDIA,
+            AapProtocol.CH_AUDIO_GUIDANCE,
+            AapProtocol.CH_AUDIO_SYSTEM -> handleAudioMessage(msg, out, tls)
+            AapProtocol.CH_AUDIO_INPUT -> handleMicInputMessage(msg, out, tls)
             else -> {
                 if (msg.messageId == AapProtocol.MSG_CHANNEL_OPEN_REQUEST) {
                     sendChannelOpenResponse(msg.channelId, out, tls)
@@ -211,6 +230,8 @@ class AapClient(
     ) {
         when (msg.messageId) {
             AapProtocol.MSG_SERVICE_DISCOVERY_REQUEST -> {
+                socket?.soTimeout = 0
+                Log.i(TAG, "Received SERVICE_DISCOVERY_REQUEST")
                 val resp = buildServiceDiscoveryResponse(config)
                 AapProtocol.writePacket(
                     output = out,
@@ -245,7 +266,7 @@ class AapClient(
             }
             AapProtocol.MSG_AUDIO_FOCUS_REQUEST -> {
                 val req = AapProtos.AudioFocusRequest.parseFrom(msg.body)
-                val nextState = if (req.type == 4) 6 else 1 // RELEASE -> LOSS, else GAIN
+                val nextState = if (req.type == 4) 4 else 1 // RELEASE -> LOSS (4), else GAIN (1)
                 val resp = AapProtos.AudioFocusResponse.newBuilder()
                     .setState(nextState)
                     .setUnsolicited(false)
@@ -362,58 +383,23 @@ class AapClient(
     ) {
         when (msg.messageId) {
             AapProtocol.MSG_CHANNEL_OPEN_REQUEST -> {
+                Log.i(TAG, "Opened VIDEO channel")
                 sendChannelOpenResponse(AapProtocol.CH_VIDEO, out, tls)
             }
             AapProtocol.MSG_AV_SETUP_REQUEST -> {
-                val setupResp = AapProtos.AVChannelSetupResponse.newBuilder()
-                    .setMediaStatus(2) // MEDIA_STATUS_READY
-                    .setMaxUnacked(1)
-                    .addConfigs(0)
-                    .build()
-                    .toByteArray()
-                AapProtocol.writePacket(
-                    output = out,
-                    channelId = AapProtocol.CH_VIDEO,
-                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
-                    messageId = AapProtocol.MSG_AV_SETUP_RESPONSE,
-                    body = setupResp,
-                    tls = tls
-                )
-
-                val focus = AapProtos.VideoFocusIndication.newBuilder()
-                    .setFocusMode(1) // FOCUSED
-                    .setUnrequested(false)
-                    .build()
-                    .toByteArray()
-                AapProtocol.writePacket(
-                    output = out,
-                    channelId = AapProtocol.CH_VIDEO,
-                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
-                    messageId = AapProtocol.MSG_VIDEO_FOCUS_INDICATION,
-                    body = focus,
-                    tls = tls
-                )
+                Log.i(TAG, "VIDEO AV_SETUP_REQUEST received")
+                sendAvSetupResponse(AapProtocol.CH_VIDEO, out, tls)
+                sendVideoFocus(out, tls)
             }
             AapProtocol.MSG_AV_START_INDICATION -> {
                 val startInd = AapProtos.AVChannelStartIndication.parseFrom(msg.body)
                 activeVideoSession = startInd.session
+                Log.i(TAG, "VIDEO AV_START_INDICATION session=$activeVideoSession")
                 onStatusChanged(AapStatus.STREAMING, "Streaming Android Auto H.264 video")
                 streamHub.updateStatus("Android Auto active", true)
             }
             AapProtocol.MSG_VIDEO_FOCUS_REQUEST -> {
-                val focus = AapProtos.VideoFocusIndication.newBuilder()
-                    .setFocusMode(1)
-                    .setUnrequested(false)
-                    .build()
-                    .toByteArray()
-                AapProtocol.writePacket(
-                    output = out,
-                    channelId = AapProtocol.CH_VIDEO,
-                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
-                    messageId = AapProtocol.MSG_VIDEO_FOCUS_INDICATION,
-                    body = focus,
-                    tls = tls
-                )
+                sendVideoFocus(out, tls)
             }
             AapProtocol.MSG_MEDIA_WITH_TIMESTAMP -> {
                 if (msg.body.size > 8) {
@@ -421,26 +407,118 @@ class AapClient(
                     val h264 = msg.body.copyOfRange(8, msg.body.size)
                     streamHub.broadcastVideoFrame(h264, tsUs)
                 }
-                sendVideoAck(out, tls)
+                sendAvMediaAck(AapProtocol.CH_VIDEO, activeVideoSession, out, tls)
             }
             AapProtocol.MSG_MEDIA_INDICATION -> {
                 if (msg.body.isNotEmpty()) {
                     streamHub.broadcastVideoFrame(msg.body, System.nanoTime() / 1000L)
                 }
-                sendVideoAck(out, tls)
+                sendAvMediaAck(AapProtocol.CH_VIDEO, activeVideoSession, out, tls)
             }
         }
     }
 
-    private fun sendVideoAck(out: OutputStream, tls: AapTlsTransport) {
-        val ack = AapProtos.AVMediaAckIndication.newBuilder()
-            .setSession(activeVideoSession)
-            .setValue(1)
+    private fun handleAudioMessage(
+        msg: AapProtocol.AssembledMessage,
+        out: OutputStream,
+        tls: AapTlsTransport
+    ) {
+        val ch = msg.channelId
+        when (msg.messageId) {
+            AapProtocol.MSG_CHANNEL_OPEN_REQUEST -> {
+                sendChannelOpenResponse(ch, out, tls)
+            }
+            AapProtocol.MSG_AV_SETUP_REQUEST -> {
+                sendAvSetupResponse(ch, out, tls)
+            }
+            AapProtocol.MSG_AV_START_INDICATION -> {
+                val startInd = AapProtos.AVChannelStartIndication.parseFrom(msg.body)
+                activeAudioSessions[ch] = startInd.session
+            }
+            AapProtocol.MSG_MEDIA_WITH_TIMESTAMP,
+            AapProtocol.MSG_MEDIA_INDICATION -> {
+                sendAvMediaAck(ch, activeAudioSessions[ch] ?: 0, out, tls)
+            }
+        }
+    }
+
+    private fun handleMicInputMessage(
+        msg: AapProtocol.AssembledMessage,
+        out: OutputStream,
+        tls: AapTlsTransport
+    ) {
+        when (msg.messageId) {
+            AapProtocol.MSG_CHANNEL_OPEN_REQUEST -> {
+                sendChannelOpenResponse(AapProtocol.CH_AUDIO_INPUT, out, tls)
+            }
+            AapProtocol.MSG_AV_SETUP_REQUEST -> {
+                sendAvSetupResponse(AapProtocol.CH_AUDIO_INPUT, out, tls)
+            }
+            AapProtocol.MSG_AV_INPUT_OPEN_REQUEST -> {
+                val resp = AapProtos.AVInputOpenResponse.newBuilder()
+                    .setSession(1)
+                    .setValue(0)
+                    .build()
+                    .toByteArray()
+                AapProtocol.writePacket(
+                    output = out,
+                    channelId = AapProtocol.CH_AUDIO_INPUT,
+                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
+                    messageId = AapProtocol.MSG_AV_INPUT_OPEN_RESPONSE,
+                    body = resp,
+                    tls = tls
+                )
+            }
+        }
+    }
+
+    private fun sendAvSetupResponse(channelId: Int, out: OutputStream, tls: AapTlsTransport) {
+        val setupResp = AapProtos.AVChannelSetupResponse.newBuilder()
+            .setMediaStatus(2) // MEDIA_STATUS_READY
+            .setMaxUnacked(4)
+            .addConfigs(0)
+            .build()
+            .toByteArray()
+        AapProtocol.writePacket(
+            output = out,
+            channelId = channelId,
+            baseFlags = AapProtocol.FLAG_ENCRYPTED,
+            messageId = AapProtocol.MSG_AV_SETUP_RESPONSE,
+            body = setupResp,
+            tls = tls
+        )
+    }
+
+    private fun sendVideoFocus(out: OutputStream, tls: AapTlsTransport) {
+        val focus = AapProtos.VideoFocusIndication.newBuilder()
+            .setFocusMode(1) // FOCUSED
+            .setUnrequested(false)
             .build()
             .toByteArray()
         AapProtocol.writePacket(
             output = out,
             channelId = AapProtocol.CH_VIDEO,
+            baseFlags = AapProtocol.FLAG_ENCRYPTED,
+            messageId = AapProtocol.MSG_VIDEO_FOCUS_INDICATION,
+            body = focus,
+            tls = tls
+        )
+    }
+
+    private fun sendAvMediaAck(
+        channelId: Int,
+        session: Int,
+        out: OutputStream,
+        tls: AapTlsTransport
+    ) {
+        val ack = AapProtos.AVMediaAckIndication.newBuilder()
+            .setSession(session)
+            .setValue(1)
+            .build()
+            .toByteArray()
+        AapProtocol.writePacket(
+            output = out,
+            channelId = channelId,
             baseFlags = AapProtocol.FLAG_ENCRYPTED,
             messageId = AapProtocol.MSG_AV_MEDIA_ACK,
             body = ack,
@@ -573,6 +651,10 @@ class AapClient(
             .addChannels(sensorChannel)
             .addChannels(videoChannel)
             .addChannels(inputChannel)
+            .addChannels(buildAudioSinkChannel(AapProtocol.CH_AUDIO_MEDIA, audioType = 3, sampleRates = listOf(48000), channels = 2))
+            .addChannels(buildAudioSinkChannel(AapProtocol.CH_AUDIO_GUIDANCE, audioType = 1, sampleRates = listOf(48000, 16000), channels = 1))
+            .addChannels(buildAudioSinkChannel(AapProtocol.CH_AUDIO_SYSTEM, audioType = 2, sampleRates = listOf(16000), channels = 1))
+            .addChannels(buildMicSourceChannel())
             .setHeadUnitName("RemoteDroid Tesla")
             .setCarModel("Tesla")
             .setCarYear("2025")
@@ -585,6 +667,49 @@ class AapClient(
             .setCanPlayNativeMediaDuringVr(true)
             .build()
     }
+
+    private fun buildAudioSinkChannel(
+        channelId: Int,
+        audioType: Int,
+        sampleRates: List<Int>,
+        channels: Int
+    ): AapProtos.ChannelDescriptor {
+        val avBuilder = AapProtos.AVChannel.newBuilder()
+            .setStreamType(1) // MEDIA_CODEC_AUDIO_PCM
+            .setAudioType(audioType)
+            .setAvailableWhileInCall(true)
+        sampleRates.forEach { sr ->
+            avBuilder.addAudioConfigs(
+                AapProtos.AudioConfig.newBuilder()
+                    .setSampleRate(sr)
+                    .setBitDepth(16)
+                    .setChannelCount(channels)
+                    .build()
+            )
+        }
+        return AapProtos.ChannelDescriptor.newBuilder()
+            .setChannelId(channelId)
+            .setAvChannel(avBuilder.build())
+            .build()
+    }
+
+    private fun buildMicSourceChannel(): AapProtos.ChannelDescriptor =
+        AapProtos.ChannelDescriptor.newBuilder()
+            .setChannelId(AapProtocol.CH_AUDIO_INPUT)
+            .setMediaSourceService(
+                AapProtos.MediaSourceService.newBuilder()
+                    .setAvailableType(1) // MEDIA_CODEC_AUDIO_PCM
+                    .setAvailableWhileInCall(true)
+                    .setAudioConfig(
+                        AapProtos.AudioConfig.newBuilder()
+                            .setSampleRate(16000)
+                            .setBitDepth(16)
+                            .setChannelCount(1)
+                            .build()
+                    )
+                    .build()
+            )
+            .build()
 
     private fun closeSocket() {
         inputChannelReady.set(false)

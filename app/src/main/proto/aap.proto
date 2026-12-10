@@ -40,6 +40,13 @@ message ChannelDescriptor {
   optional SensorChannel sensor_channel = 2;
   optional AVChannel av_channel = 3;
   optional InputChannel input_channel = 4;
+  optional MediaSourceService media_source_service = 5;
+}
+
+message MediaSourceService {
+  optional int32 available_type = 1; // 1 = AUDIO_PCM
+  optional AudioConfig audio_config = 2;
+  optional bool available_while_in_call = 3;
 }
 
 message SensorChannel {
@@ -147,6 +154,18 @@ message AVChannelStartIndication {
 message AVMediaAckIndication {
   required int32 session = 1;
   required uint32 value = 2;
+}
+
+message AVInputOpenRequest {
+  required bool open = 1;
+  optional bool anc = 2;
+  optional bool ec = 3;
+  optional int32 max_unacked = 4;
+}
+
+message AVInputOpenResponse {
+  required int32 session = 1;
+  required uint32 value = 2; // 0 = OK
 }
 
 message VideoFocusRequest {

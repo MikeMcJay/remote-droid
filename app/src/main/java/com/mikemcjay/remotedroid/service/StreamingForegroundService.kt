@@ -80,6 +80,7 @@ class StreamingForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        RemoteDroidRuntime.init(applicationContext)
         createNotificationChannel()
         certManager = TlsCertificateManager(applicationContext)
         testGenerator = TestStreamGenerator(streamHub)
@@ -110,7 +111,7 @@ class StreamingForegroundService : Service() {
                 RemoteDroidRuntime.updateState {
                     it.copy(
                         relayStatus = relayStatus,
-                        lastError = err ?: it.lastError
+                        lastError = if (relayStatus == RelayStatus.CONNECTED) null else (err ?: it.lastError)
                     )
                 }
             }

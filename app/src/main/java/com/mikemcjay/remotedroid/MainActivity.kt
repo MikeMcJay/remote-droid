@@ -44,6 +44,7 @@ import com.mikemcjay.remotedroid.ui.theme.RemoteDroidTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        RemoteDroidRuntime.init(this)
         enableEdgeToEdge()
         setContent {
             RemoteDroidTheme {

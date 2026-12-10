@@ -1,5 +1,7 @@
 package com.mikemcjay.remotedroid.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,12 +14,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -25,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.VideoFpsPreset
 import com.mikemcjay.remotedroid.data.VideoResolutionPreset
+import com.mikemcjay.remotedroid.server.TlsCertificateManager
 
 @Composable
 fun SettingsScreen(
@@ -33,6 +42,25 @@ fun SettingsScreen(
     onUpdateConfig: ((StreamConfig) -> StreamConfig) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    var aapCertImportError by remember { mutableStateOf<String?>(null) }
+    val aapCertPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                TlsCertificateManager.importPkcs12ToInternalFile(context, uri, "aap_headunit.p12")
+            }.onSuccess { importedPath ->
+                aapCertImportError = null
+                onUpdateConfig {
+                    it.copy(useCustomAapCert = true, aapPkcs12Path = importedPath)
+                }
+            }.onFailure { err ->
+                aapCertImportError = err.message ?: "Failed to import PKCS12 certificate"
+            }
+        }
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -267,6 +295,96 @@ fun SettingsScreen(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+            }
+        }
+
+        // Android Auto Head Unit Client Certificate (AAP mTLS on :5277)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Android Auto Head Unit Certificate (AAP)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Android Auto's Head Unit Server (:5277) validates client certificates against Google's Automotive trust anchor. If you have an authorized head unit PKCS12 (.p12/.pfx), load it below.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                ToggleSettingRow(
+                    title = "Use Custom AAP Client PKCS12",
+                    subtitle = "Present your .p12 / .pfx during Android Auto TLS handshake",
+                    checked = config.useCustomAapCert,
+                    enabled = !lockedWhileRunning,
+                    onCheckedChange = { checked -> onUpdateConfig { it.copy(useCustomAapCert = checked) } }
+                )
+
+                if (config.useCustomAapCert) {
+                    OutlinedButton(
+                        onClick = { aapCertPicker.launch(arrayOf("*/*")) },
+                        enabled = !lockedWhileRunning,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Pick .p12 / .pfx File")
+                    }
+
+                    aapCertImportError?.let { err ->
+                        Text(
+                            text = err,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    OutlinedTextField(
+                        value = config.aapPkcs12Path,
+                        onValueChange = { path -> onUpdateConfig { it.copy(aapPkcs12Path = path) } },
+                        enabled = !lockedWhileRunning,
+                        label = { Text("Path to AAP .p12 / .pfx") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = config.aapPkcs12Password,
+                        onValueChange = { pwd -> onUpdateConfig { it.copy(aapPkcs12Password = pwd) } },
+                        enabled = !lockedWhileRunning,
+                        label = { Text("AAP Keystore Password (leave blank if none)") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (config.aapPkcs12Path.isNotBlank()) {
+                        val certStatus = remember(config.aapPkcs12Path, config.aapPkcs12Password) {
+                            runCatching {
+                                val info = TlsCertificateManager.loadPkcs12FromPath(
+                                    config.aapPkcs12Path,
+                                    config.aapPkcs12Password
+                                )
+                                val cert = info.keyStore.getCertificate(info.keyAlias)
+                                    as? java.security.cert.X509Certificate
+                                val subject = cert?.subjectX500Principal?.name ?: info.keyAlias
+                                true to "Certificate ready ($subject)"
+                            }.getOrElse { err ->
+                                false to (err.message ?: "Unable to read PKCS12 keystore")
+                            }
+                        }
+                        Text(
+                            text = certStatus.second,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (certStatus.first) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            }
+                        )
+                    }
                 }
             }
         }
