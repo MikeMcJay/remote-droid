@@ -3,15 +3,21 @@ package com.mikemcjay.remotedroid
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.graphics.Color as AndroidColor
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Dashboard
@@ -23,14 +29,18 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.mikemcjay.remotedroid.data.ConnectionMode
 import com.mikemcjay.remotedroid.data.PipelineStatus
@@ -39,13 +49,18 @@ import com.mikemcjay.remotedroid.service.StreamingForegroundService
 import com.mikemcjay.remotedroid.ui.DashboardScreen
 import com.mikemcjay.remotedroid.ui.SettingsScreen
 import com.mikemcjay.remotedroid.ui.SetupGuideScreen
+import com.mikemcjay.remotedroid.ui.theme.AppBackground
+import com.mikemcjay.remotedroid.ui.theme.NavBarBackground
 import com.mikemcjay.remotedroid.ui.theme.RemoteDroidTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         RemoteDroidRuntime.init(this)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+        )
         setContent {
             RemoteDroidTheme {
                 RemoteDroidApp()
@@ -109,13 +124,29 @@ fun RemoteDroidApp() {
         state.serviceStatus == PipelineStatus.STARTING
 
     Scaffold(
+        containerColor = AppBackground,
         topBar = {
             TopAppBar(
-                title = { Text("RemoteDroid") }
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = AppBackground
+                ),
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.app_logo),
+                            contentDescription = "RemoteDroid Logo",
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text("Remote Droid")
+                    }
+                }
             )
         },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(containerColor = NavBarBackground) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
