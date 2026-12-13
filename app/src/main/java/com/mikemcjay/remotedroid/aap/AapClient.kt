@@ -814,7 +814,8 @@ class AapClient(
             .addChannels(sensorChannel)
             .addChannels(videoChannel)
             .addChannels(inputChannel)
-            .addChannels(buildAudioSinkChannel(AapProtocol.CH_AUDIO_MEDIA, audioType = 3, sampleRates = listOf(48000), channels = 2))
+            // Keep guidance/system/mic channels so Android Auto satisfies required audio services,
+            // while omitting CH_AUDIO_MEDIA so Spotify/music stay natively on Tesla Bluetooth A2DP.
             .addChannels(buildAudioSinkChannel(AapProtocol.CH_AUDIO_GUIDANCE, audioType = 1, sampleRates = listOf(48000, 16000), channels = 1))
             .addChannels(buildAudioSinkChannel(AapProtocol.CH_AUDIO_SYSTEM, audioType = 2, sampleRates = listOf(16000), channels = 1))
             .addChannels(buildMicSourceChannel())
