@@ -164,7 +164,7 @@ fun DashboardScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    ConnectionMode.entries.forEach { mode ->
+                    listOf(ConnectionMode.DOMAIN_RELAY, ConnectionMode.LOCAL_HOTSPOT).forEach { mode ->
                         FilterChip(
                             selected = config.connectionMode == mode,
                             onClick = { if (!isRunning) onSelectConnectionMode(mode) },
@@ -450,10 +450,22 @@ private fun copyToClipboard(context: Context, text: String) {
 }
 
 private fun openAndroidAutoSettings(context: Context) {
-    val launchIntent = context.packageManager.getLaunchIntentForPackage("com.google.android.projection.gearhead")
-    if (launchIntent != null) {
-        context.startActivity(launchIntent)
-    } else {
-        Toast.makeText(context, "Android Auto app not found on this device", Toast.LENGTH_SHORT).show()
+    val gearheadPkg = "com.google.android.projection.gearhead"
+    val candidates = listOfNotNull(
+        Intent("com.google.android.projection.gearhead.SETTINGS").setPackage(gearheadPkg),
+        Intent(Intent.ACTION_APPLICATION_PREFERENCES).setPackage(gearheadPkg),
+        Intent().setClassName(
+            gearheadPkg,
+            "com.google.android.projection.gearhead.companion.settings.DefaultSettingsActivity"
+        ),
+        context.packageManager.getLaunchIntentForPackage(gearheadPkg),
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$gearheadPkg"))
+    )
+
+    for (intent in candidates) {
+        if (runCatching { context.startActivity(intent) }.isSuccess) {
+            return
+        }
     }
+    Toast.makeText(context, "Android Auto settings not found on this device", Toast.LENGTH_SHORT).show()
 }
