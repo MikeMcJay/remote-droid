@@ -171,14 +171,12 @@ class StreamHub {
                 val pid = buf.get().toInt() and 0xFF
                 val xNorm = buf.short.toInt() and 0xFFFF
                 val yNorm = buf.short.toInt() and 0xFFFF
-                val relX = ((xNorm / 65535.0) * (framing.activeWidth - 1))
+                val xPx = ((xNorm / 65535.0) * (framing.activeWidth - 1))
                     .roundToInt()
                     .coerceIn(0, framing.activeWidth - 1)
-                val relY = ((yNorm / 65535.0) * (framing.activeHeight - 1))
+                val yPx = ((yNorm / 65535.0) * (framing.activeHeight - 1))
                     .roundToInt()
                     .coerceIn(0, framing.activeHeight - 1)
-                val xPx = (framing.cropX + relX).coerceIn(0, framing.streamWidth - 1)
-                val yPx = (framing.cropY + relY).coerceIn(0, framing.streamHeight - 1)
                 pointers.add(BrowserTouchPointer(pid, xPx, yPx))
             }
             return BrowserTouchEvent(

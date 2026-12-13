@@ -801,8 +801,8 @@ class AapClient(
                     .addSupportedKeycodes(88) // MEDIA_PREVIOUS
                     .addTouchScreenConfig(
                         AapProtos.TouchConfig.newBuilder()
-                            .setWidth(res.width)
-                            .setHeight(res.height)
+                            .setWidth(framing.activeWidth)
+                            .setHeight(framing.activeHeight)
                             .setType(1) // CAPACITIVE
                             .build()
                     )

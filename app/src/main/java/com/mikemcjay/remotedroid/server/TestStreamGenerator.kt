@@ -230,16 +230,14 @@ class TestStreamGenerator(
         canvas.drawLine(barLeft, height * 0.72f, barRight, height * 0.72f, subTextPaint)
         canvas.drawCircle(dotX, height * 0.72f, 14f, accentPaint)
 
-        // Draw recent touch feedback ring mapped into active cropped coordinates
+        // Draw recent touch feedback ring mapped directly into active display coordinates
         val elapsedTap = System.currentTimeMillis() - lastTapTimeMs
         if (lastTapX >= 0f && elapsedTap in 0..1500) {
-            val localX = lastTapX - cropX
-            val localY = lastTapY - cropY
             val radius = 24f + (elapsedTap / 1500f) * 60f
             tapPaint.alpha = ((1f - elapsedTap / 1500f) * 255).toInt().coerceIn(0, 255)
-            canvas.drawCircle(localX, localY, radius, tapPaint)
+            canvas.drawCircle(lastTapX, lastTapY, radius, tapPaint)
             canvas.drawText(
-                "Tap: (${lastTapX.toInt()}, ${lastTapY.toInt()}) -> local (${localX.toInt()}, ${localY.toInt()})",
+                "Tap: (${lastTapX.toInt()}, ${lastTapY.toInt()})",
                 textX,
                 height * 0.85f,
                 greenPaint.apply { textSize = subTextPaint.textSize }

@@ -108,7 +108,7 @@ class StreamHubTest {
     }
 
     @Test
-    fun parseTouchPacketMapsCroppedActiveAreaIntoBaseFrameCoordinates() {
+    fun parseTouchPacketMapsActiveAreaCoordinatesWithoutMarginOffset() {
         val framing = VideoFramingGeometry(
             streamWidth = 1280,
             streamHeight = 720,
@@ -126,21 +126,21 @@ class StreamHubTest {
         buf.put(0.toByte())
         buf.put(2.toByte())
 
-        // Pointer 0: top-left (0, 0) -> (cropX=280, cropY=0)
+        // Pointer 0: top-left (0, 0) -> (0, 0) in CarDisplay space
         buf.put(0.toByte())
         buf.putShort(0)
         buf.putShort(0)
 
-        // Pointer 1: bottom-right (65535, 65535) -> (280 + 719 = 999, 719)
+        // Pointer 1: bottom-right (65535, 65535) -> (719, 719) in CarDisplay space
         buf.put(1.toByte())
         buf.putShort(65535.toShort())
         buf.putShort(65535.toShort())
 
         val parsed = StreamHub.parseTouchPacket(buf.array(), framing)
         assertNotNull(parsed)
-        assertEquals(280, parsed!!.pointers[0].xPx)
+        assertEquals(0, parsed!!.pointers[0].xPx)
         assertEquals(0, parsed.pointers[0].yPx)
-        assertEquals(999, parsed.pointers[1].xPx)
+        assertEquals(719, parsed.pointers[1].xPx)
         assertEquals(719, parsed.pointers[1].yPx)
     }
 
