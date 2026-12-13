@@ -27,7 +27,8 @@ import okio.ByteString.Companion.toByteString
 class RelayClient(
     private val streamHub: StreamHub,
     private val onTouchEvent: (BrowserTouchEvent) -> Unit,
-    private val onRelayStatusChanged: (RelayStatus, String?) -> Unit
+    private val onRelayStatusChanged: (RelayStatus, String?) -> Unit,
+    private val onViewportReported: (ViewportReport) -> Unit = {}
 ) {
     companion object {
         private const val TAG = "RelayClient"
@@ -136,13 +137,16 @@ class RelayClient(
                 }
             }
 
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                StreamHub.parseViewportMessage(text)?.let(onViewportReported)
+            }
+
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 val data = bytes.toByteArray()
                 if (data.isEmpty()) return
                 when (data[0]) {
                     StreamHub.MSG_TYPE_TOUCH -> {
-                        val res = config.resolution
-                        StreamHub.parseTouchPacket(data, res.width, res.height)?.let(onTouchEvent)
+                        StreamHub.parseTouchPacket(data, streamHub.activeFraming)?.let(onTouchEvent)
                     }
                     StreamHub.MSG_TYPE_PING -> {
                         webSocket.send(bytes)

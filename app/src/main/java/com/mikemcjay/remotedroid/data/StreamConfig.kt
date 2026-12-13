@@ -37,10 +37,34 @@ enum class ConnectionMode(val label: String) {
     BOTH("Both")
 }
 
+enum class VideoFramingMode(val label: String, val shortLabel: String, val description: String) {
+    ADAPTIVE(
+        label = "Adaptive",
+        shortLabel = "Auto",
+        description = "Reflows Android Auto natively to fill the entire browser window"
+    ),
+    COVER(
+        label = "Zoom Crop",
+        shortLabel = "Crop",
+        description = "Keeps 16:9 Android Auto and crops edges to fill browser"
+    ),
+    STRETCH(
+        label = "Stretch",
+        shortLabel = "Stretch",
+        description = "Stretches 16:9 Android Auto to fill browser window"
+    ),
+    FIT(
+        label = "Fit 16:9",
+        shortLabel = "16:9",
+        description = "Maintains fixed 16:9 aspect ratio with letterboxing"
+    )
+}
+
 data class StreamConfig(
     val resolution: VideoResolutionPreset = VideoResolutionPreset.HD_720P,
     val fps: VideoFpsPreset = VideoFpsPreset.FPS_60,
     val dpi: Int = 160,
+    val framingMode: VideoFramingMode = VideoFramingMode.ADAPTIVE,
     val connectionMode: ConnectionMode = ConnectionMode.DOMAIN_RELAY,
     val relayBaseUrl: String = "https://stream.remotedroid.app",
     val relayRoomId: String = "tesla1",

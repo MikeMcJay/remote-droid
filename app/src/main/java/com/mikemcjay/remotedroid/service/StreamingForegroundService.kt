@@ -22,14 +22,18 @@ import com.mikemcjay.remotedroid.data.PipelineStatus
 import com.mikemcjay.remotedroid.data.RelayStatus
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.StreamSourceMode
+import com.mikemcjay.remotedroid.data.VideoFramingMode
 import com.mikemcjay.remotedroid.server.BrowserTouchEvent
 import com.mikemcjay.remotedroid.server.NetworkUtils
 import com.mikemcjay.remotedroid.server.RelayClient
 import com.mikemcjay.remotedroid.server.StreamHub
 import com.mikemcjay.remotedroid.server.TestStreamGenerator
 import com.mikemcjay.remotedroid.server.TlsCertificateManager
+import com.mikemcjay.remotedroid.server.VideoFramingGeometry
+import com.mikemcjay.remotedroid.server.ViewportReport
 import com.mikemcjay.remotedroid.server.WebServer
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -78,6 +82,12 @@ class StreamingForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private val touchCounter = AtomicLong(0L)
 
+    @Volatile
+    private var latestViewport: ViewportReport? = null
+
+    @Volatile
+    private var framingModeOverride: VideoFramingMode? = null
+
     override fun onCreate() {
         super.onCreate()
         RemoteDroidRuntime.init(applicationContext)
@@ -101,7 +111,8 @@ class StreamingForegroundService : Service() {
             context = applicationContext,
             streamHub = streamHub,
             certManager = certManager,
-            onTouchEvent = ::handleBrowserTouch
+            onTouchEvent = ::handleBrowserTouch,
+            onViewportReported = ::handleViewportReport
         )
 
         relayClient = RelayClient(
@@ -114,10 +125,54 @@ class StreamingForegroundService : Service() {
                         lastError = if (relayStatus == RelayStatus.CONNECTED) null else (err ?: it.lastError)
                     )
                 }
-            }
+            },
+            onViewportReported = ::handleViewportReport
         )
 
         observeMetrics()
+    }
+
+    private fun handleViewportReport(report: ViewportReport) {
+        latestViewport = report
+        if (report.framingMode != null) {
+            framingModeOverride = report.framingMode
+        }
+        val cfg = RemoteDroidRuntime.config.value
+        val effectiveMode = framingModeOverride ?: cfg.framingMode
+        val framing = StreamHub.computeFramingGeometry(
+            baseWidth = cfg.resolution.width,
+            baseHeight = cfg.resolution.height,
+            viewportWidth = report.width,
+            viewportHeight = report.height,
+            framingMode = effectiveMode
+        )
+        Log.i(
+            TAG,
+            "Viewport ${report.width}x${report.height} (${effectiveMode.name}) -> " +
+                "active ${framing.activeWidth}x${framing.activeHeight} (margins=${framing.marginWidth}x${framing.marginHeight})"
+        )
+        if (cfg.sourceMode == StreamSourceMode.ANDROID_AUTO) {
+            aapClient.updateFraming(framing, effectiveMode)
+        } else {
+            testGenerator.updateFraming(framing, effectiveMode)
+        }
+    }
+
+    private fun currentFramingFor(config: StreamConfig): Pair<VideoFramingGeometry, VideoFramingMode> {
+        val effectiveMode = framingModeOverride ?: config.framingMode
+        val vp = latestViewport
+        val geometry = if (vp != null) {
+            StreamHub.computeFramingGeometry(
+                baseWidth = config.resolution.width,
+                baseHeight = config.resolution.height,
+                viewportWidth = vp.width,
+                viewportHeight = vp.height,
+                framingMode = effectiveMode
+            )
+        } else {
+            VideoFramingGeometry(config.resolution.width, config.resolution.height)
+        }
+        return geometry to effectiveMode
     }
 
     private fun handleBrowserTouch(touchEvent: BrowserTouchEvent) {
@@ -166,6 +221,7 @@ class StreamingForegroundService : Service() {
 
     private fun startPipeline(config: StreamConfig) {
         stopPipelineComponentsOnly()
+        framingModeOverride = null
         touchCounter.set(0L)
         streamHub.clearVideoCache()
 
@@ -243,15 +299,16 @@ class StreamingForegroundService : Service() {
                 }
                 updateNotification("Open $displayUrl in Tesla browser")
 
+                val (initialFraming, initialFramingMode) = currentFramingFor(config)
                 when (config.sourceMode) {
                     StreamSourceMode.ANDROID_AUTO -> {
-                        aapClient.start(scope, config)
+                        aapClient.start(scope, config, initialFraming, initialFramingMode)
                     }
                     StreamSourceMode.SYNTHETIC_TEST -> {
                         RemoteDroidRuntime.updateState {
                             it.copy(aapStatus = AapStatus.TEST_STREAM)
                         }
-                        testGenerator.start(scope, config)
+                        testGenerator.start(scope, config, initialFraming, initialFramingMode)
                     }
                 }
 
@@ -270,6 +327,8 @@ class StreamingForegroundService : Service() {
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start streaming pipeline", e)
                 RemoteDroidRuntime.updateState {

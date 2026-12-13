@@ -1,9 +1,12 @@
 package com.mikemcjay.remotedroid
 
+import com.mikemcjay.remotedroid.data.VideoFramingMode
 import com.mikemcjay.remotedroid.server.StreamHub
+import com.mikemcjay.remotedroid.server.VideoFramingGeometry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -59,5 +62,102 @@ class StreamHubTest {
         val delta = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x22)
         assertFalse(StreamHub.containsCodecConfigNalu(delta))
         assertFalse(StreamHub.containsIdrOrConfigNalu(delta))
+    }
+
+    @Test
+    fun computeFramingGeometryAdaptsNarrowAndWideViewportsWithEvenOffsets() {
+        // Portrait-ish shrunk Tesla panel (~3:4) on 1280x720 base
+        val narrow = StreamHub.computeFramingGeometry(
+            baseWidth = 1280,
+            baseHeight = 720,
+            viewportWidth = 600,
+            viewportHeight = 800,
+            framingMode = VideoFramingMode.ADAPTIVE
+        )
+        assertEquals(1280, narrow.streamWidth)
+        assertEquals(720, narrow.streamHeight)
+        assertEquals(0, narrow.marginHeight)
+        assertEquals(720, narrow.activeHeight)
+        assertTrue(narrow.marginWidth > 0)
+        assertEquals(0, narrow.marginWidth % 4)
+        assertEquals(narrow.marginWidth / 2, narrow.cropX)
+        assertEquals(1280 - narrow.marginWidth, narrow.activeWidth)
+        assertEquals(540, narrow.activeWidth) // round(720 * 0.75) = 540 -> margin 740
+
+        // Ultra-wide panel (~3.55:1) on 1280x720 base
+        val wide = StreamHub.computeFramingGeometry(
+            baseWidth = 1280,
+            baseHeight = 720,
+            viewportWidth = 1920,
+            viewportHeight = 540,
+            framingMode = VideoFramingMode.ADAPTIVE
+        )
+        assertEquals(0, wide.marginWidth)
+        assertEquals(1280, wide.activeWidth)
+        assertTrue(wide.marginHeight > 0)
+        assertEquals(0, wide.marginHeight % 4)
+        assertEquals(wide.marginHeight / 2, wide.cropY)
+        assertEquals(720 - wide.marginHeight, wide.activeHeight)
+
+        // Exact 16:9 or non-adaptive framing modes keep zero margins
+        val exact = StreamHub.computeFramingGeometry(1280, 720, 1920, 1080, VideoFramingMode.ADAPTIVE)
+        assertFalse(exact.hasMargins)
+
+        val cover = StreamHub.computeFramingGeometry(1280, 720, 600, 800, VideoFramingMode.COVER)
+        assertFalse(cover.hasMargins)
+    }
+
+    @Test
+    fun parseTouchPacketMapsCroppedActiveAreaIntoBaseFrameCoordinates() {
+        val framing = VideoFramingGeometry(
+            streamWidth = 1280,
+            streamHeight = 720,
+            marginWidth = 560,
+            marginHeight = 0,
+            cropX = 280,
+            cropY = 0,
+            activeWidth = 720,
+            activeHeight = 720
+        )
+
+        val buf = ByteBuffer.allocate(4 + 2 * 5).order(ByteOrder.BIG_ENDIAN)
+        buf.put(StreamHub.MSG_TYPE_TOUCH)
+        buf.put(0.toByte())
+        buf.put(0.toByte())
+        buf.put(2.toByte())
+
+        // Pointer 0: top-left (0, 0) -> (cropX=280, cropY=0)
+        buf.put(0.toByte())
+        buf.putShort(0)
+        buf.putShort(0)
+
+        // Pointer 1: bottom-right (65535, 65535) -> (280 + 719 = 999, 719)
+        buf.put(1.toByte())
+        buf.putShort(65535.toShort())
+        buf.putShort(65535.toShort())
+
+        val parsed = StreamHub.parseTouchPacket(buf.array(), framing)
+        assertNotNull(parsed)
+        assertEquals(280, parsed!!.pointers[0].xPx)
+        assertEquals(0, parsed.pointers[0].yPx)
+        assertEquals(999, parsed.pointers[1].xPx)
+        assertEquals(719, parsed.pointers[1].yPx)
+    }
+
+    @Test
+    fun parseViewportMessageExtractsDimensionsAndOptionalFramingMode() {
+        val parsed = StreamHub.parseViewportMessage(
+            """{"type":"viewport","width":640,"height":820,"dpr":1,"framingMode":"COVER"}"""
+        )
+        assertNotNull(parsed)
+        assertEquals(640, parsed!!.width)
+        assertEquals(820, parsed.height)
+        assertEquals(VideoFramingMode.COVER, parsed.framingMode)
+
+        val noMode = StreamHub.parseViewportMessage("""{"type":"viewport","width":1280,"height":720}""")
+        assertNotNull(noMode)
+        assertNull(noMode!!.framingMode)
+
+        assertNull(StreamHub.parseViewportMessage("""{"type":"other","width":100,"height":100}"""))
     }
 }

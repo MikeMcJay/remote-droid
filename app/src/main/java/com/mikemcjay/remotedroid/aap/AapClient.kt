@@ -4,8 +4,11 @@ import android.util.Log
 import com.mikemcjay.remotedroid.aap.proto.AapProtos
 import com.mikemcjay.remotedroid.data.AapStatus
 import com.mikemcjay.remotedroid.data.StreamConfig
+import com.mikemcjay.remotedroid.data.VideoFramingMode
 import com.mikemcjay.remotedroid.server.BrowserTouchEvent
 import com.mikemcjay.remotedroid.server.StreamHub
+import com.mikemcjay.remotedroid.server.VideoFramingGeometry
+import kotlin.math.abs
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.InputStream
@@ -37,13 +40,21 @@ class AapClient(
         private const val TAG = "AapClient"
         private const val HU_HOST = "127.0.0.1"
         private const val HU_PORT = 5277
+        private const val MIN_MARGIN_CHANGE_PX = 32
+        private const val BYEBYE_RESPONSE_TIMEOUT_MS = 1200L
+        private const val RESTART_SETTLE_DELAY_MS = 2500L
+        private const val RENEGOTIATE_COOLDOWN_MS = 5000L
     }
 
     private var job: Job? = null
+    private var pendingFramingJob: Job? = null
+    private var clientScope: CoroutineScope? = null
     private var socket: Socket? = null
     private var output: OutputStream? = null
     private var tls: AapTlsTransport? = null
     private val inputChannelReady = AtomicBoolean(false)
+    private val sessionStreaming = AtomicBoolean(false)
+    private val renegotiating = AtomicBoolean(false)
 
     @Volatile
     private var activeVideoSession = 0
@@ -52,41 +63,175 @@ class AapClient(
     @Volatile
     private var activeConfig: StreamConfig = StreamConfig()
 
-    fun start(scope: CoroutineScope, config: StreamConfig) {
+    @Volatile
+    private var desiredFraming: VideoFramingGeometry = VideoFramingGeometry(1280, 720)
+
+    @Volatile
+    private var sessionFraming: VideoFramingGeometry = VideoFramingGeometry(1280, 720)
+
+    @Volatile
+    private var desiredFramingMode: VideoFramingMode = VideoFramingMode.ADAPTIVE
+
+    @Volatile
+    private var quickReconnectRequested = false
+
+    @Volatile
+    private var lastRenegotiateAtMs = 0L
+
+    fun start(
+        scope: CoroutineScope,
+        config: StreamConfig,
+        initialFraming: VideoFramingGeometry = VideoFramingGeometry(config.resolution.width, config.resolution.height),
+        framingMode: VideoFramingMode = config.framingMode
+    ) {
         stop()
+        clientScope = scope
         activeConfig = config
+        desiredFraming = initialFraming
+        sessionFraming = initialFraming
+        desiredFramingMode = framingMode
+        quickReconnectRequested = false
+        renegotiating.set(false)
+        sessionStreaming.set(false)
+
         streamHub.updateStreamConfig(
             config.resolution.width,
             config.resolution.height,
             config.fps.fps,
-            "aap"
+            "aap",
+            initialFraming,
+            framingMode
         )
 
         job = scope.launch(Dispatchers.IO) {
             while (isActive) {
+                val framingForSession = desiredFraming
+                sessionFraming = framingForSession
                 try {
-                    runSession(config)
+                    runSession(config, framingForSession)
                 } catch (e: Exception) {
                     if (!isActive) break
-                    Log.w(TAG, "AAP session ended: ${e.message}")
-                    val uiMsg = if (e is SocketTimeoutException) {
-                        "Head Unit Server (:5277) timed out — restart Head Unit Server in Android Auto settings"
+                    if (quickReconnectRequested) {
+                        Log.i(TAG, "AAP restarting for updated viewport margins: ${desiredFraming.activeWidth}x${desiredFraming.activeHeight}")
                     } else {
-                        "Waiting for Head Unit Server on :5277 (${e.message ?: "connection failed"})"
+                        Log.w(TAG, "AAP session ended: ${e.message}")
+                        val uiMsg = if (e is SocketTimeoutException) {
+                            "Head Unit Server (:5277) timed out — restart Head Unit Server in Android Auto settings"
+                        } else {
+                            "Waiting for Head Unit Server on :5277 (${e.message ?: "connection failed"})"
+                        }
+                        onStatusChanged(AapStatus.ERROR, uiMsg)
+                        streamHub.updateStatus("Waiting for Android Auto Head Unit Server (:5277)...", false)
                     }
-                    onStatusChanged(AapStatus.ERROR, uiMsg)
-                    streamHub.updateStatus("Waiting for Android Auto Head Unit Server (:5277)...", false)
                 } finally {
                     closeSocket()
                 }
                 if (isActive) {
-                    delay(2000)
+                    val fastRestart = quickReconnectRequested
+                    quickReconnectRequested = false
+                    renegotiating.set(false)
+                    if (fastRestart) {
+                        streamHub.clearVideoCache()
+                        // Give GH.DHUService sufficient time to finish tearing down surfaces/CarRegion before connecting again
+                        delay(RESTART_SETTLE_DELAY_MS)
+                    } else {
+                        delay(2000)
+                    }
                 }
             }
         }
     }
 
-    private fun runSession(config: StreamConfig) {
+    fun updateFraming(geometry: VideoFramingGeometry, mode: VideoFramingMode) {
+        val prevMode = desiredFramingMode
+        desiredFraming = geometry
+        desiredFramingMode = mode
+
+        if (!framingDiffersSignificantly(geometry, sessionFraming)) {
+            if (prevMode != mode) {
+                streamHub.updateStreamConfig(
+                    activeConfig.resolution.width,
+                    activeConfig.resolution.height,
+                    activeConfig.fps.fps,
+                    "aap",
+                    sessionFraming,
+                    mode
+                )
+            }
+            return
+        }
+
+        // Only initiate a graceful teardown when AA has finished streaming; if a session is connecting
+        // or restarting, the next runSession() picks up desiredFraming automatically (or checks on start).
+        if (!sessionStreaming.get() || job?.isActive != true) {
+            return
+        }
+
+        scheduleGracefulRestart()
+    }
+
+    private fun framingDiffersSignificantly(
+        candidate: VideoFramingGeometry,
+        baseline: VideoFramingGeometry
+    ): Boolean {
+        val marginDelta = abs(candidate.marginWidth - baseline.marginWidth) +
+            abs(candidate.marginHeight - baseline.marginHeight)
+        return marginDelta >= MIN_MARGIN_CHANGE_PX || (candidate.hasMargins != baseline.hasMargins)
+    }
+
+    private fun scheduleGracefulRestart() {
+        val launchScope = clientScope ?: return
+        val now = System.currentTimeMillis()
+        val remainingCooldown = (lastRenegotiateAtMs + RENEGOTIATE_COOLDOWN_MS) - now
+
+        pendingFramingJob?.cancel()
+        pendingFramingJob = launchScope.launch(Dispatchers.IO) {
+            if (remainingCooldown > 0) {
+                delay(remainingCooldown)
+            }
+            if (!isActive || job?.isActive != true || !sessionStreaming.get()) return@launch
+            val target = desiredFraming
+            if (!framingDiffersSignificantly(target, sessionFraming)) return@launch
+            if (!renegotiating.compareAndSet(false, true)) return@launch
+
+            val currentOut = output
+            val currentTls = tls
+            val targetSock = socket
+            if (currentOut == null || currentTls == null || targetSock == null) {
+                renegotiating.set(false)
+                return@launch
+            }
+
+            lastRenegotiateAtMs = System.currentTimeMillis()
+            quickReconnectRequested = true
+            streamHub.updateStatus("Adapting Android Auto to ${target.activeWidth}x${target.activeHeight}...", false)
+
+            try {
+                val bye = AapProtos.ByeByeRequest.newBuilder()
+                    .setReason(1) // USER_SELECTION
+                    .build()
+                    .toByteArray()
+                AapProtocol.writePacket(
+                    output = currentOut,
+                    channelId = AapProtocol.CH_CONTROL,
+                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
+                    messageId = AapProtocol.MSG_BYEBYE_REQUEST,
+                    body = bye,
+                    tls = currentTls
+                )
+            } catch (_: Exception) {
+                closeSocket()
+                return@launch
+            }
+
+            delay(BYEBYE_RESPONSE_TIMEOUT_MS)
+            if (socket === targetSock) {
+                closeSocket()
+            }
+        }
+    }
+
+    private fun runSession(config: StreamConfig, framing: VideoFramingGeometry) {
         onStatusChanged(AapStatus.CONNECTING, "Connecting to Android Auto on 127.0.0.1:5277...")
         streamHub.updateStatus("Connecting to Android Auto Head Unit Server...", false)
 
@@ -231,8 +376,16 @@ class AapClient(
         when (msg.messageId) {
             AapProtocol.MSG_SERVICE_DISCOVERY_REQUEST -> {
                 socket?.soTimeout = 0
-                Log.i(TAG, "Received SERVICE_DISCOVERY_REQUEST")
-                val resp = buildServiceDiscoveryResponse(config)
+                Log.i(TAG, "Received SERVICE_DISCOVERY_REQUEST (margins=${sessionFraming.marginWidth}x${sessionFraming.marginHeight})")
+                streamHub.updateStreamConfig(
+                    config.resolution.width,
+                    config.resolution.height,
+                    config.fps.fps,
+                    "aap",
+                    sessionFraming,
+                    desiredFramingMode
+                )
+                val resp = buildServiceDiscoveryResponse(config, sessionFraming)
                 AapProtocol.writePacket(
                     output = out,
                     channelId = AapProtocol.CH_CONTROL,
@@ -309,6 +462,9 @@ class AapClient(
                     body = resp,
                     tls = tls
                 )
+                closeSocket()
+            }
+            AapProtocol.MSG_BYEBYE_RESPONSE -> {
                 closeSocket()
             }
         }
@@ -394,9 +550,13 @@ class AapClient(
             AapProtocol.MSG_AV_START_INDICATION -> {
                 val startInd = AapProtos.AVChannelStartIndication.parseFrom(msg.body)
                 activeVideoSession = startInd.session
+                sessionStreaming.set(true)
                 Log.i(TAG, "VIDEO AV_START_INDICATION session=$activeVideoSession")
                 onStatusChanged(AapStatus.STREAMING, "Streaming Android Auto H.264 video")
                 streamHub.updateStatus("Android Auto active", true)
+                if (framingDiffersSignificantly(desiredFraming, sessionFraming)) {
+                    scheduleGracefulRestart()
+                }
             }
             AapProtocol.MSG_VIDEO_FOCUS_REQUEST -> {
                 sendVideoFocus(out, tls)
@@ -595,7 +755,10 @@ class AapClient(
         }
     }
 
-    private fun buildServiceDiscoveryResponse(config: StreamConfig): AapProtos.ServiceDiscoveryResponse {
+    private fun buildServiceDiscoveryResponse(
+        config: StreamConfig,
+        framing: VideoFramingGeometry
+    ): AapProtos.ServiceDiscoveryResponse {
         val res = config.resolution
         val sensorChannel = AapProtos.ChannelDescriptor.newBuilder()
             .setChannelId(AapProtocol.CH_SENSOR)
@@ -618,8 +781,8 @@ class AapClient(
                         AapProtos.VideoConfig.newBuilder()
                             .setVideoResolution(res.aapCode)
                             .setVideoFps(config.fps.aapCode)
-                            .setMarginWidth(0)
-                            .setMarginHeight(0)
+                            .setMarginWidth(framing.marginWidth)
+                            .setMarginHeight(framing.marginHeight)
                             .setDpi(config.dpi)
                             .build()
                     )
@@ -712,6 +875,7 @@ class AapClient(
             .build()
 
     private fun closeSocket() {
+        sessionStreaming.set(false)
         inputChannelReady.set(false)
         try { socket?.close() } catch (_: Exception) {}
         socket = null
@@ -720,6 +884,8 @@ class AapClient(
     }
 
     fun stop() {
+        pendingFramingJob?.cancel()
+        pendingFramingJob = null
         job?.cancel()
         job = null
         closeSocket()

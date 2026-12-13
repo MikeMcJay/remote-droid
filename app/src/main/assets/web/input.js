@@ -17,6 +17,7 @@
             this.sendFn = sendFn;
             this.targetWidth = 1280;
             this.targetHeight = 720;
+            this.renderMode = "fill";
             this.activePointers = new Map();
             this._bind();
         }
@@ -26,13 +27,22 @@
             this.targetHeight = height;
         }
 
-        _getContainedRect() {
-            const rect = this.canvas.getBoundingClientRect();
+        setRenderMode(mode) {
+            if (mode === "contain" || mode === "cover" || mode === "fill") {
+                this.renderMode = mode;
+            }
+        }
+
+        _getAspectBox(rect, isCover) {
             const videoAspect = this.targetWidth / this.targetHeight;
             const elemAspect = rect.width / rect.height;
+            if (!isFinite(videoAspect) || !isFinite(elemAspect) || elemAspect <= 0) {
+                return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+            }
 
+            const fitByHeight = isCover ? (elemAspect < videoAspect) : (elemAspect > videoAspect);
             let renderWidth, renderHeight, offsetX, offsetY;
-            if (elemAspect > videoAspect) {
+            if (fitByHeight) {
                 renderHeight = rect.height;
                 renderWidth = renderHeight * videoAspect;
                 offsetX = rect.left + (rect.width - renderWidth) / 2;
@@ -46,8 +56,16 @@
             return { x: offsetX, y: offsetY, width: renderWidth, height: renderHeight };
         }
 
+        _getTargetBox() {
+            const rect = this.canvas.getBoundingClientRect();
+            if (this.renderMode === "fill") {
+                return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+            }
+            return this._getAspectBox(rect, this.renderMode === "cover");
+        }
+
         _normalize(clientX, clientY) {
-            const box = this._getContainedRect();
+            const box = this._getTargetBox();
             const nx = Math.min(1, Math.max(0, (clientX - box.x) / box.width));
             const ny = Math.min(1, Math.max(0, (clientY - box.y) / box.height));
             return {

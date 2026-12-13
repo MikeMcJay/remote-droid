@@ -32,6 +32,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.VideoFpsPreset
+import com.mikemcjay.remotedroid.data.VideoFramingMode
 import com.mikemcjay.remotedroid.data.VideoResolutionPreset
 import com.mikemcjay.remotedroid.server.TlsCertificateManager
 
@@ -132,6 +133,28 @@ fun SettingsScreen(
                         )
                     }
                 }
+
+                Text("Video Framing", style = MaterialTheme.typography.labelMedium)
+                VideoFramingMode.entries.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        pair.forEach { mode ->
+                            FilterChip(
+                                selected = config.framingMode == mode,
+                                onClick = { onUpdateConfig { it.copy(framingMode = mode) } },
+                                enabled = !lockedWhileRunning,
+                                label = { Text(mode.label) }
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = config.framingMode.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
 
                 ToggleSettingRow(
                     title = "Night Mode",

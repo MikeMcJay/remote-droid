@@ -17,6 +17,10 @@
 
             this.streamWidth = 1280;
             this.streamHeight = 720;
+            this.cropX = 0;
+            this.cropY = 0;
+            this.activeWidth = 1280;
+            this.activeHeight = 720;
             this.sps = null;
             this.pps = null;
             this.codecString = null;
@@ -25,12 +29,16 @@
             this.lastStatsTime = performance.now();
         }
 
-        setStreamConfig(width, height) {
+        setStreamConfig(width, height, cropX, cropY, activeWidth, activeHeight) {
             this.streamWidth = width;
             this.streamHeight = height;
-            if (this.canvas.width !== width || this.canvas.height !== height) {
-                this.canvas.width = width;
-                this.canvas.height = height;
+            this.cropX = cropX || 0;
+            this.cropY = cropY || 0;
+            this.activeWidth = activeWidth || width;
+            this.activeHeight = activeHeight || height;
+            if (this.canvas.width !== this.activeWidth || this.canvas.height !== this.activeHeight) {
+                this.canvas.width = this.activeWidth;
+                this.canvas.height = this.activeHeight;
             }
         }
 
@@ -56,11 +64,18 @@
             const self = this;
             this.decoder = new VideoDecoder({
                 output: function (frame) {
-                    if (self.canvas.width !== frame.displayWidth || self.canvas.height !== frame.displayHeight) {
-                        self.canvas.width = frame.displayWidth;
-                        self.canvas.height = frame.displayHeight;
+                    const sx = Math.min(Math.max(0, self.cropX), Math.max(0, frame.displayWidth - 1));
+                    const sy = Math.min(Math.max(0, self.cropY), Math.max(0, frame.displayHeight - 1));
+                    const targetW = self.activeWidth || frame.displayWidth;
+                    const targetH = self.activeHeight || frame.displayHeight;
+                    const sw = Math.max(1, Math.min(targetW, frame.displayWidth - sx));
+                    const sh = Math.max(1, Math.min(targetH, frame.displayHeight - sy));
+
+                    if (self.canvas.width !== sw || self.canvas.height !== sh) {
+                        self.canvas.width = sw;
+                        self.canvas.height = sh;
                     }
-                    self.ctx.drawImage(frame, 0, 0, self.canvas.width, self.canvas.height);
+                    self.ctx.drawImage(frame, sx, sy, sw, sh, 0, 0, sw, sh);
                     frame.close();
 
                     if (!self.hasRenderedFirstFrame) {

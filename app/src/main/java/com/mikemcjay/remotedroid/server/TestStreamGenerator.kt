@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.util.Log
 import android.view.Surface
 import com.mikemcjay.remotedroid.data.StreamConfig
+import com.mikemcjay.remotedroid.data.VideoFramingMode
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -42,6 +43,12 @@ class TestStreamGenerator(
     @Volatile
     private var lastTapTimeMs: Long = 0L
 
+    @Volatile
+    private var activeConfig: StreamConfig = StreamConfig()
+
+    @Volatile
+    private var activeFraming: VideoFramingGeometry = VideoFramingGeometry(1280, 720)
+
     fun onTouch(event: BrowserTouchEvent) {
         val first = event.pointers.firstOrNull() ?: return
         lastTapX = first.xPx.toFloat()
@@ -49,14 +56,34 @@ class TestStreamGenerator(
         lastTapTimeMs = System.currentTimeMillis()
     }
 
-    fun start(scope: CoroutineScope, config: StreamConfig) {
+    fun updateFraming(geometry: VideoFramingGeometry, mode: VideoFramingMode) {
+        activeFraming = geometry
+        val cfg = activeConfig
+        streamHub.updateStreamConfig(
+            cfg.resolution.width,
+            cfg.resolution.height,
+            cfg.fps.fps,
+            "test",
+            geometry,
+            mode
+        )
+    }
+
+    fun start(
+        scope: CoroutineScope,
+        config: StreamConfig,
+        initialFraming: VideoFramingGeometry = VideoFramingGeometry(config.resolution.width, config.resolution.height),
+        framingMode: VideoFramingMode = config.framingMode
+    ) {
         stop()
+        activeConfig = config
+        activeFraming = initialFraming
         val width = config.resolution.width
         val height = config.resolution.height
         val fps = config.fps.fps
 
-        streamHub.updateStreamConfig(width, height, fps, "test")
-        streamHub.updateStatus("Test H.264 stream active (${width}x$height @ ${fps}fps)", false)
+        streamHub.updateStreamConfig(width, height, fps, "test", initialFraming, framingMode)
+        streamHub.updateStatus("Test H.264 stream active (${initialFraming.activeWidth}x${initialFraming.activeHeight} @ ${fps}fps)", false)
 
         job = scope.launch(Dispatchers.Default) {
             var codec: MediaCodec? = null
@@ -101,10 +128,22 @@ class TestStreamGenerator(
                 while (isActive) {
                     val canvas: Canvas = inputSurface.lockCanvas(null)
                     try {
+                        val framing = activeFraming
+                        canvas.drawColor(Color.BLACK)
+                        canvas.save()
+                        canvas.clipRect(
+                            framing.cropX,
+                            framing.cropY,
+                            framing.cropX + framing.activeWidth,
+                            framing.cropY + framing.activeHeight
+                        )
+                        canvas.translate(framing.cropX.toFloat(), framing.cropY.toFloat())
                         drawTestFrame(
                             canvas = canvas,
-                            width = width,
-                            height = height,
+                            width = framing.activeWidth,
+                            height = framing.activeHeight,
+                            cropX = framing.cropX,
+                            cropY = framing.cropY,
                             fps = fps,
                             frameIndex = frameIndex,
                             timeStr = timeFormat.format(Date()),
@@ -116,6 +155,7 @@ class TestStreamGenerator(
                             subTextPaint = subTextPaint,
                             tapPaint = tapPaint
                         )
+                        canvas.restore()
                     } finally {
                         inputSurface.unlockCanvasAndPost(canvas)
                     }
@@ -138,6 +178,8 @@ class TestStreamGenerator(
         canvas: Canvas,
         width: Int,
         height: Int,
+        cropX: Int,
+        cropY: Int,
         fps: Int,
         frameIndex: Long,
         timeStr: String,
@@ -152,49 +194,55 @@ class TestStreamGenerator(
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
         // Left AA-style sidebar
-        val sidebarW = width * 0.10f
+        val sidebarW = (width * 0.12f).coerceIn(48f, 128f)
         canvas.drawRect(0f, 0f, sidebarW, height.toFloat(), cardPaint)
         canvas.drawCircle(sidebarW / 2f, height * 0.16f, sidebarW * 0.24f, accentPaint)
         canvas.drawCircle(sidebarW / 2f, height * 0.36f, sidebarW * 0.18f, greenPaint)
 
         // Main card
-        val pad = width * 0.04f
+        val pad = (minOf(width, height) * 0.04f).coerceAtLeast(12f)
         canvas.drawRoundRect(
             sidebarW + pad,
             pad,
             width - pad,
             height - pad,
-            28f,
-            28f,
+            24f,
+            24f,
             cardPaint
         )
 
+        val minDim = minOf(width, height)
+        textPaint.textSize = (minDim * 0.055f).coerceIn(18f, 40f)
+        subTextPaint.textSize = (minDim * 0.034f).coerceIn(13f, 24f)
+
         val textX = sidebarW + pad * 2f
-        canvas.drawText("RemoteDroid — WebCodecs H.264 Test Stream", textX, height * 0.22f, textPaint)
-        canvas.drawText("Resolution: ${width}x$height @ $fps FPS", textX, height * 0.33f, subTextPaint)
+        canvas.drawText("RemoteDroid — WebCodecs H.264", textX, height * 0.22f, textPaint)
+        canvas.drawText("Active: ${width}x$height @ $fps FPS", textX, height * 0.33f, subTextPaint)
         canvas.drawText("Time: $timeStr   |   Frame #$frameIndex", textX, height * 0.43f, subTextPaint)
-        canvas.drawText("Tap anywhere on the screen to test touch input round-trip.", textX, height * 0.55f, subTextPaint)
+        canvas.drawText("Tap anywhere to verify touch alignment.", textX, height * 0.55f, subTextPaint)
 
         // Moving progress bar to prove real-time motion
         val barLeft = textX
-        val barRight = width - pad * 2f
+        val barRight = (width - pad * 2f).coerceAtLeast(barLeft + 40f)
         val barW = barRight - barLeft
         val progress = ((frameIndex % 120) / 120f)
         val dotX = barLeft + barW * progress
         canvas.drawLine(barLeft, height * 0.72f, barRight, height * 0.72f, subTextPaint)
-        canvas.drawCircle(dotX, height * 0.72f, 16f, accentPaint)
+        canvas.drawCircle(dotX, height * 0.72f, 14f, accentPaint)
 
-        // Draw recent touch feedback ring
+        // Draw recent touch feedback ring mapped into active cropped coordinates
         val elapsedTap = System.currentTimeMillis() - lastTapTimeMs
         if (lastTapX >= 0f && elapsedTap in 0..1500) {
+            val localX = lastTapX - cropX
+            val localY = lastTapY - cropY
             val radius = 24f + (elapsedTap / 1500f) * 60f
             tapPaint.alpha = ((1f - elapsedTap / 1500f) * 255).toInt().coerceIn(0, 255)
-            canvas.drawCircle(lastTapX, lastTapY, radius, tapPaint)
+            canvas.drawCircle(localX, localY, radius, tapPaint)
             canvas.drawText(
-                "Last Tap: (${lastTapX.toInt()}, ${lastTapY.toInt()})",
+                "Tap: (${lastTapX.toInt()}, ${lastTapY.toInt()}) -> local (${localX.toInt()}, ${localY.toInt()})",
                 textX,
                 height * 0.85f,
-                greenPaint.apply { textSize = height * 0.032f }
+                greenPaint.apply { textSize = subTextPaint.textSize }
             )
         }
     }

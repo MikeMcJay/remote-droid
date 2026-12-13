@@ -35,7 +35,7 @@ class WebServer(
     private val streamHub: StreamHub,
     private val certManager: TlsCertificateManager,
     private val onTouchEvent: (BrowserTouchEvent) -> Unit,
-    private val onViewportReported: (Int, Int) -> Unit = { _, _ -> }
+    private val onViewportReported: (ViewportReport) -> Unit = {}
 ) {
     companion object {
         private const val TAG = "RemoteDroidWebServer"
@@ -128,8 +128,7 @@ class WebServer(
                                         if (data.isNotEmpty()) {
                                             when (data[0]) {
                                                 StreamHub.MSG_TYPE_TOUCH -> {
-                                                    val res = activeConfig.resolution
-                                                    StreamHub.parseTouchPacket(data, res.width, res.height)
+                                                    StreamHub.parseTouchPacket(data, streamHub.activeFraming)
                                                         ?.let(onTouchEvent)
                                                 }
                                                 StreamHub.MSG_TYPE_PING -> {
@@ -139,14 +138,8 @@ class WebServer(
                                         }
                                     }
                                     is Frame.Text -> {
-                                        val msg = frame.readText()
-                                        if (msg.contains("\"viewport\"")) {
-                                            val w = Regex("\"width\"\\s*:\\s*(\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull()
-                                            val h = Regex("\"height\"\\s*:\\s*(\\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull()
-                                            if (w != null && h != null) {
-                                                onViewportReported(w, h)
-                                            }
-                                        }
+                                        StreamHub.parseViewportMessage(frame.readText())
+                                            ?.let(onViewportReported)
                                     }
                                     else -> Unit
                                 }

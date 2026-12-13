@@ -17,6 +17,7 @@
             </div>
             <div class="hud-right">
                 <span id="stats-text" class="stats"></span>
+                <button id="btn-framing" class="hud-btn" title="Cycle Video Framing Mode">Frame: Auto</button>
                 <button id="btn-fullscreen" class="hud-btn" title="Toggle Fullscreen">Fullscreen</button>
                 <button id="btn-reconnect" class="hud-btn" title="Reconnect Stream">Reconnect</button>
             </div>
@@ -37,6 +38,7 @@
     <script src="input.js"></script>
     <script>
         (function () {
+            const appEl = document.getElementById("app");
             const canvas = document.getElementById("video-canvas");
             const overlay = document.getElementById("overlay");
             const overlayTitle = document.getElementById("overlay-title");
@@ -47,13 +49,29 @@
             const statusDot = document.getElementById("status-dot");
             const statusText = document.getElementById("status-text");
             const statsText = document.getElementById("stats-text");
+            const btnFraming = document.getElementById("btn-framing");
             const btnFullscreen = document.getElementById("btn-fullscreen");
             const btnReconnect = document.getElementById("btn-reconnect");
+
+            const FRAMING_ORDER = ["ADAPTIVE", "COVER", "STRETCH", "FIT"];
+            const FRAMING_LABELS = {
+                ADAPTIVE: "Frame: Auto",
+                COVER: "Frame: Crop",
+                STRETCH: "Frame: Stretch",
+                FIT: "Frame: 16:9"
+            };
 
             let ws = null;
             let hudTimer = null;
             let pingTimer = null;
+            let viewportTimer = null;
             let lastRttMs = null;
+            let currentFramingMode = "ADAPTIVE";
+            let activeWidth = 1280;
+            let activeHeight = 720;
+            let lastReportedWidth = 0;
+            let lastReportedHeight = 0;
+            let lastReportedMode = null;
 
             const decoder = new window.RemoteDroidDecoder(canvas, {
                 onReady: function (width, height) {
@@ -76,6 +94,74 @@
                     ws.send(packet);
                 }
             });
+
+            function getViewportSize() {
+                const w = Math.max(1, Math.round(appEl.clientWidth || window.innerWidth || 1280));
+                const h = Math.max(1, Math.round(appEl.clientHeight || window.innerHeight || 720));
+                return { width: w, height: h };
+            }
+
+            function resolveRenderMode(framingMode) {
+                if (framingMode === "FIT") return "contain";
+                if (framingMode === "STRETCH") return "fill";
+                if (framingMode === "COVER") return "cover";
+
+                // ADAPTIVE: always fill the browser viewport so active AA content (maps + apps)
+                // is never cropped off at the edges before or after margin renegotiation.
+                return "fill";
+            }
+
+            function applyFramingLayout() {
+                const renderMode = resolveRenderMode(currentFramingMode);
+                canvas.classList.remove("render-contain", "render-cover", "render-fill");
+                canvas.classList.add("render-" + renderMode);
+                inputHandler.setRenderMode(renderMode);
+                btnFraming.textContent = FRAMING_LABELS[currentFramingMode] || "Frame: Auto";
+            }
+
+            function sendViewportReport(force) {
+                if (!ws || ws.readyState !== WebSocket.OPEN) return;
+                const vp = getViewportSize();
+                const sizeChanged = Math.abs(vp.width - lastReportedWidth) >= 24 ||
+                    Math.abs(vp.height - lastReportedHeight) >= 24;
+                const modeChanged = lastReportedMode !== currentFramingMode;
+                if (!force && !sizeChanged && !modeChanged) return;
+
+                lastReportedWidth = vp.width;
+                lastReportedHeight = vp.height;
+                lastReportedMode = currentFramingMode;
+
+                ws.send(JSON.stringify({
+                    type: "viewport",
+                    width: vp.width,
+                    height: vp.height,
+                    dpr: window.devicePixelRatio || 1,
+                    framingMode: currentFramingMode
+                }));
+            }
+
+            function scheduleViewportSync() {
+                applyFramingLayout();
+                clearTimeout(viewportTimer);
+                viewportTimer = setTimeout(function () {
+                    sendViewportReport(false);
+                }, 1200);
+            }
+
+            if (typeof ResizeObserver !== "undefined") {
+                new ResizeObserver(scheduleViewportSync).observe(appEl);
+            }
+            window.addEventListener("resize", scheduleViewportSync);
+
+            btnFraming.addEventListener("click", function () {
+                const idx = FRAMING_ORDER.indexOf(currentFramingMode);
+                currentFramingMode = FRAMING_ORDER[(idx + 1) % FRAMING_ORDER.length];
+                applyFramingLayout();
+                sendViewportReport(true);
+                scheduleHudHide();
+            });
+
+            applyFramingLayout();
 
             function setStatus(state, text) {
                 statusDot.className = "dot " + state;
@@ -162,14 +248,10 @@
                 ws.onopen = function () {
                     setStatus("connecting", "Waiting for Android Auto video...");
                     showOverlay("Connected", "Waiting for Android Auto video stream...", false);
-                    // Report viewport dimensions to server
-                    const viewportMsg = JSON.stringify({
-                        type: "viewport",
-                        width: window.innerWidth,
-                        height: window.innerHeight,
-                        dpr: window.devicePixelRatio || 1
-                    });
-                    ws.send(viewportMsg);
+                    lastReportedWidth = 0;
+                    lastReportedHeight = 0;
+                    lastReportedMode = null;
+                    sendViewportReport(true);
                     pingTimer = setInterval(sendPing, 2000);
                 };
 
@@ -184,8 +266,21 @@
                         const text = new TextDecoder().decode(data.subarray(1));
                         try {
                             const cfg = JSON.parse(text);
-                            decoder.setStreamConfig(cfg.width || 1280, cfg.height || 720);
-                            inputHandler.setTargetResolution(cfg.width || 1280, cfg.height || 720);
+                            const baseW = cfg.width || 1280;
+                            const baseH = cfg.height || 720;
+                            const cropX = cfg.cropX || 0;
+                            const cropY = cfg.cropY || 0;
+                            activeWidth = cfg.activeWidth || baseW;
+                            activeHeight = cfg.activeHeight || baseH;
+                            if (cfg.framingMode && FRAMING_ORDER.indexOf(cfg.framingMode) >= 0) {
+                                currentFramingMode = cfg.framingMode;
+                            }
+                            decoder.setStreamConfig(baseW, baseH, cropX, cropY, activeWidth, activeHeight);
+                            inputHandler.setTargetResolution(activeWidth, activeHeight);
+                            applyFramingLayout();
+                            if (decoder.hasRenderedFirstFrame) {
+                                setStatus("connected", "Streaming " + activeWidth + "x" + activeHeight);
+                            }
                         } catch (err) {
                             console.warn("Invalid config message", err);
                         }
