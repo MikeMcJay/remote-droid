@@ -30,6 +30,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.DirectionsCar
+import androidx.compose.material.icons.filled.LocalParking
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -467,6 +469,20 @@ private fun AndroidAutoPlayerScreen(
                         Icon(Icons.Default.AspectRatio, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(framingMode.shortLabel)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            hudInteractionTick++
+                            RemoteDroidRuntime.setParkedState(!config.isParked)
+                        }
+                    ) {
+                        Icon(
+                            imageVector = if (config.isParked) Icons.Default.LocalParking else Icons.Default.DirectionsCar,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (config.isParked) "Parked" else "Driving")
                     }
                     OutlinedButton(onClick = onBackToDashboard) {
                         Icon(

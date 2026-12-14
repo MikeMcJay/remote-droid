@@ -69,6 +69,24 @@ object AapProtocol {
     const val MSG_SENSOR_START_RESPONSE = 0x8002
     const val MSG_SENSOR_EVENT_INDICATION = 0x8003
 
+    // Sensor Types (ServiceDiscoveryResponse / SensorStartRequest / SensorEventIndication)
+    const val SENSOR_SPEED = 3
+    const val SENSOR_PARKING_BRAKE = 7
+    const val SENSOR_GEAR = 8
+    const val SENSOR_NIGHT_MODE = 10
+    const val SENSOR_DRIVING_STATUS = 13
+
+    // DrivingStatusData bitmask flags
+    const val DRIVING_STATUS_UNRESTRICTED = 0
+    const val DRIVING_STATUS_NO_VIDEO = 1
+    const val DRIVING_STATUS_NO_KEYBOARD_INPUT = 2
+
+    // GearData values (AAP CarSensorEvent)
+    const val GEAR_NEUTRAL = 0
+    const val GEAR_DRIVE = 100
+    const val GEAR_PARK = 101
+    const val GEAR_REVERSE = 102
+
     data class Frame(
         val channelId: Int,
         val flags: Int,

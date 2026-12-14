@@ -207,6 +207,7 @@ fun RemoteDroidApp() {
                 config = config,
                 lockedWhileRunning = isRunning,
                 onUpdateConfig = { transform -> RemoteDroidRuntime.updateConfig(transform) },
+                onSetParked = { parked -> RemoteDroidRuntime.setParkedState(parked) },
                 modifier = Modifier.padding(innerPadding)
             )
             else -> SetupGuideScreen(modifier = Modifier.padding(innerPadding))

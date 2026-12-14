@@ -28,6 +28,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -69,10 +70,12 @@ class AapClient(
     private var output: OutputStream? = null
     private var tls: AapTlsTransport? = null
     private val inputChannelReady = AtomicBoolean(false)
+    private val sensorChannelReady = AtomicBoolean(false)
     private val sessionStreaming = AtomicBoolean(false)
     private val renegotiating = AtomicBoolean(false)
     private val micSessionCounter = AtomicInteger(1)
     private val touchExecutor = Executors.newSingleThreadExecutor()
+    private val startedSensorTypes = ConcurrentHashMap.newKeySet<Int>()
 
     @Volatile
     private var activeVideoSession = 0
@@ -81,6 +84,9 @@ class AapClient(
 
     @Volatile
     private var activeConfig: StreamConfig = StreamConfig()
+
+    @Volatile
+    private var isParked: Boolean = true
 
     @Volatile
     private var desiredFraming: VideoFramingGeometry = VideoFramingGeometry(1280, 720)
@@ -106,6 +112,7 @@ class AapClient(
         stop()
         clientScope = scope
         activeConfig = config
+        isParked = config.isParked
         desiredFraming = initialFraming
         sessionFraming = initialFraming
         desiredFramingMode = framingMode
@@ -511,11 +518,20 @@ class AapClient(
         config: StreamConfig
     ) {
         if (msg.messageId == AapProtocol.MSG_CHANNEL_OPEN_REQUEST) {
+            Log.i(TAG, "Opened SENSOR channel")
+            sensorChannelReady.set(true)
             sendChannelOpenResponse(AapProtocol.CH_SENSOR, out, tls)
             return
         }
         if (msg.messageId == AapProtocol.MSG_SENSOR_START_REQUEST) {
             val req = AapProtos.SensorStartRequest.parseFrom(msg.body)
+            val currentParked = isParked
+            Log.i(
+                TAG,
+                "SENSOR_START_REQUEST sensorType=${req.sensorType} interval=${req.refreshInterval} parked=$currentParked"
+            )
+            startedSensorTypes.add(req.sensorType)
+
             val resp = AapProtos.SensorStartResponse.newBuilder()
                 .setStatus(0)
                 .build()
@@ -529,25 +545,114 @@ class AapClient(
                 tls = tls
             )
 
-            // Push initial DrivingStatus (UNRESTRICTED) and NightMode
             val eventBuilder = AapProtos.SensorEventIndication.newBuilder()
-            if (req.sensorType == 13) {
-                eventBuilder.addDrivingStatusData(
-                    AapProtos.DrivingStatusData.newBuilder().setStatus(0).build()
-                )
-            } else if (req.sensorType == 10) {
-                eventBuilder.addNightModeData(
-                    AapProtos.NightModeData.newBuilder().setIsNight(config.nightMode).build()
+            if (appendSensorData(eventBuilder, req.sensorType, currentParked, config.nightMode)) {
+                AapProtocol.writePacket(
+                    output = out,
+                    channelId = AapProtocol.CH_SENSOR,
+                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
+                    messageId = AapProtocol.MSG_SENSOR_EVENT_INDICATION,
+                    body = eventBuilder.build().toByteArray(),
+                    tls = tls
                 )
             }
-            AapProtocol.writePacket(
-                output = out,
-                channelId = AapProtocol.CH_SENSOR,
-                baseFlags = AapProtocol.FLAG_ENCRYPTED,
-                messageId = AapProtocol.MSG_SENSOR_EVENT_INDICATION,
-                body = eventBuilder.build().toByteArray(),
-                tls = tls
-            )
+        }
+    }
+
+    /**
+     * Updates whether the virtual head unit signals a stationary parked state (parking brake
+     * engaged, Park gear, unrestricted driving status) or driving state, and pushes a live
+     * [AapProtos.SensorEventIndication] if a session is currently active.
+     */
+    fun updateParkedState(parked: Boolean) {
+        isParked = parked
+        activeConfig = activeConfig.copy(isParked = parked)
+
+        val currentOut = output
+        val currentTls = tls
+        val launchScope = clientScope
+        if (currentOut == null || currentTls == null || !sensorChannelReady.get() || launchScope == null) {
+            return
+        }
+
+        launchScope.launch(Dispatchers.IO) {
+            try {
+                val eventBuilder = AapProtos.SensorEventIndication.newBuilder()
+                val targetTypes = listOf(
+                    AapProtocol.SENSOR_SPEED,
+                    AapProtocol.SENSOR_PARKING_BRAKE,
+                    AapProtocol.SENSOR_GEAR,
+                    AapProtocol.SENSOR_DRIVING_STATUS
+                ).filter { startedSensorTypes.isEmpty() || it in startedSensorTypes }
+
+                var hasAny = false
+                for (sensorType in targetTypes) {
+                    if (appendSensorData(eventBuilder, sensorType, parked, activeConfig.nightMode)) {
+                        hasAny = true
+                    }
+                }
+                if (!hasAny) return@launch
+
+                AapProtocol.writePacket(
+                    output = currentOut,
+                    channelId = AapProtocol.CH_SENSOR,
+                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
+                    messageId = AapProtocol.MSG_SENSOR_EVENT_INDICATION,
+                    body = eventBuilder.build().toByteArray(),
+                    tls = currentTls
+                )
+                Log.i(TAG, "Pushed live vehicle state update: parked=$parked sensors=$targetTypes")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to push live parked state update: ${e.message}")
+            }
+        }
+    }
+
+    private fun appendSensorData(
+        builder: AapProtos.SensorEventIndication.Builder,
+        sensorType: Int,
+        parked: Boolean,
+        nightMode: Boolean
+    ): Boolean {
+        return when (sensorType) {
+            AapProtocol.SENSOR_SPEED -> {
+                builder.addSpeedData(
+                    AapProtos.SpeedData.newBuilder().setSpeedE3(0).build()
+                )
+                true
+            }
+            AapProtocol.SENSOR_PARKING_BRAKE -> {
+                builder.addParkingBrakeData(
+                    AapProtos.ParkingBrakeData.newBuilder().setParkingBrake(parked).build()
+                )
+                true
+            }
+            AapProtocol.SENSOR_GEAR -> {
+                builder.addGearData(
+                    AapProtos.GearData.newBuilder()
+                        .setGear(if (parked) AapProtocol.GEAR_PARK else AapProtocol.GEAR_DRIVE)
+                        .build()
+                )
+                true
+            }
+            AapProtocol.SENSOR_NIGHT_MODE -> {
+                builder.addNightModeData(
+                    AapProtos.NightModeData.newBuilder().setIsNight(nightMode).build()
+                )
+                true
+            }
+            AapProtocol.SENSOR_DRIVING_STATUS -> {
+                val status = if (parked) {
+                    AapProtocol.DRIVING_STATUS_UNRESTRICTED
+                } else {
+                    AapProtocol.DRIVING_STATUS_NO_VIDEO or AapProtocol.DRIVING_STATUS_NO_KEYBOARD_INPUT
+                }
+                builder.addDrivingStatusData(
+                    AapProtos.DrivingStatusData.newBuilder().setStatus(status).build()
+                )
+                true
+            }
+            else -> false
         }
     }
 
@@ -982,8 +1087,11 @@ class AapClient(
             .setChannelId(AapProtocol.CH_SENSOR)
             .setSensorChannel(
                 AapProtos.SensorChannel.newBuilder()
-                    .addSensors(AapProtos.Sensor.newBuilder().setSensorType(10).build()) // NIGHT_DATA
-                    .addSensors(AapProtos.Sensor.newBuilder().setSensorType(13).build()) // DRIVING_STATUS
+                    .addSensors(AapProtos.Sensor.newBuilder().setSensorType(AapProtocol.SENSOR_SPEED).build())
+                    .addSensors(AapProtos.Sensor.newBuilder().setSensorType(AapProtocol.SENSOR_PARKING_BRAKE).build())
+                    .addSensors(AapProtos.Sensor.newBuilder().setSensorType(AapProtocol.SENSOR_GEAR).build())
+                    .addSensors(AapProtos.Sensor.newBuilder().setSensorType(AapProtocol.SENSOR_NIGHT_MODE).build())
+                    .addSensors(AapProtos.Sensor.newBuilder().setSensorType(AapProtocol.SENSOR_DRIVING_STATUS).build())
                     .build()
             )
             .build()
@@ -1100,6 +1208,8 @@ class AapClient(
     private fun closeSocket() {
         sessionStreaming.set(false)
         inputChannelReady.set(false)
+        sensorChannelReady.set(false)
+        startedSensorTypes.clear()
         stopMicCapture()
         stopAllAudioOutputTracks()
         try { socket?.close() } catch (_: Exception) {}

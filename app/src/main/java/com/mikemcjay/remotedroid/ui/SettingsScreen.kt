@@ -41,6 +41,7 @@ fun SettingsScreen(
     config: StreamConfig,
     lockedWhileRunning: Boolean,
     onUpdateConfig: ((StreamConfig) -> StreamConfig) -> Unit,
+    onSetParked: (Boolean) -> Unit = { parked -> onUpdateConfig { it.copy(isParked = parked) } },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -165,6 +166,14 @@ fun SettingsScreen(
                 )
 
                 ToggleSettingRow(
+                    title = "Parked Mode",
+                    subtitle = "Signal engaged parking brake, Park gear, and unrestricted status to Android Auto (updates live)",
+                    checked = config.isParked,
+                    enabled = true,
+                    onCheckedChange = onSetParked
+                )
+
+                ToggleSettingRow(
                     title = "Left-Hand Drive",
                     subtitle = "Places Android Auto taskbar on driver side",
                     checked = config.leftHandDrive,
@@ -204,6 +213,7 @@ fun SettingsScreen(
                     onValueChange = { url -> onUpdateConfig { it.copy(relayBaseUrl = url) } },
                     enabled = !lockedWhileRunning,
                     label = { Text("Relay Base URL (e.g. https://stream.yourdomain.com)") },
+                    placeholder = { Text("https://stream.yourdomain.com") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

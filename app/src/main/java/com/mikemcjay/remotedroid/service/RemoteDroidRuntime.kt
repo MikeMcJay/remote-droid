@@ -42,13 +42,18 @@ object RemoteDroidRuntime {
     @Volatile
     private var onLocalViewportCallback: ((ViewportReport) -> Unit)? = null
 
+    @Volatile
+    private var onLocalParkedCallback: ((Boolean) -> Unit)? = null
+
     fun attachServiceBridge(
         streamHub: StreamHub,
         onTouch: (BrowserTouchEvent) -> Unit,
-        onViewport: (ViewportReport) -> Unit
+        onViewport: (ViewportReport) -> Unit,
+        onParkedChanged: (Boolean) -> Unit = {}
     ) {
         onLocalTouchCallback = onTouch
         onLocalViewportCallback = onViewport
+        onLocalParkedCallback = onParkedChanged
         _activeStreamHub.value = streamHub
     }
 
@@ -56,6 +61,7 @@ object RemoteDroidRuntime {
         _activeStreamHub.value = null
         onLocalTouchCallback = null
         onLocalViewportCallback = null
+        onLocalParkedCallback = null
     }
 
     fun dispatchLocalTouch(event: BrowserTouchEvent) {
@@ -64,6 +70,11 @@ object RemoteDroidRuntime {
 
     fun reportLocalViewport(report: ViewportReport) {
         onLocalViewportCallback?.invoke(report)
+    }
+
+    fun setParkedState(parked: Boolean) {
+        updateConfig { it.copy(isParked = parked) }
+        onLocalParkedCallback?.invoke(parked)
     }
 
     fun init(context: Context) {

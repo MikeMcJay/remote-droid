@@ -231,8 +231,23 @@ message SensorStartResponse {
 }
 
 message SensorEventIndication {
+  repeated SpeedData speed_data = 3;
+  repeated ParkingBrakeData parking_brake_data = 7;
+  repeated GearData gear_data = 8;
   repeated NightModeData night_mode_data = 10;
   repeated DrivingStatusData driving_status_data = 13;
+}
+
+message SpeedData {
+  required int32 speed_e3 = 1;
+}
+
+message ParkingBrakeData {
+  required bool parking_brake = 1;
+}
+
+message GearData {
+  required int32 gear = 1; // 0 = NEUTRAL, 100 = DRIVE, 101 = PARK, 102 = REVERSE
 }
 
 message NightModeData {

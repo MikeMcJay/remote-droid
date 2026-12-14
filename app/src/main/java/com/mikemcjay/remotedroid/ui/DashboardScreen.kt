@@ -66,6 +66,7 @@ import com.mikemcjay.remotedroid.data.PipelineStatus
 import com.mikemcjay.remotedroid.data.RelayStatus
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.StreamSourceMode
+import com.mikemcjay.remotedroid.service.RemoteDroidRuntime
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -182,6 +183,31 @@ fun DashboardScreen(
                             label = { Text(mode.label, maxLines = 1) }
                         )
                     }
+                }
+
+                if (!isRunning && config.connectionMode.usesRelay && config.relayBaseUrl.isBlank()) {
+                    Text(
+                        text = "Enter your Relay Base URL in Settings before starting ${config.connectionMode.label}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                // Live Parked / Driving vehicle sensor state switcher
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = config.isParked,
+                        onClick = { RemoteDroidRuntime.setParkedState(true) },
+                        label = { Text("Parked (Unrestricted)", maxLines = 1) }
+                    )
+                    FilterChip(
+                        selected = !config.isParked,
+                        onClick = { RemoteDroidRuntime.setParkedState(false) },
+                        label = { Text("Driving", maxLines = 1) }
+                    )
                 }
 
                 Button(
@@ -349,6 +375,7 @@ fun DashboardScreen(
                     fontWeight = FontWeight.SemiBold
                 )
                 MetricRow("Video Preset", "${config.resolution.label} @ ${config.fps.label}")
+                MetricRow("Vehicle State", if (config.isParked) "Parked (Unrestricted)" else "Driving (Restricted)")
                 MetricRow("Source State", state.aapStatus.label, highlight = state.aapStatus == AapStatus.STREAMING || state.aapStatus == AapStatus.TEST_STREAM)
                 MetricRow("Active Transport", state.transportStatus, highlight = state.transportStatus.startsWith("WebRTC P2P"))
                 MetricRow("Domain Relay", state.relayStatus.label, highlight = state.relayStatus == RelayStatus.CONNECTED)

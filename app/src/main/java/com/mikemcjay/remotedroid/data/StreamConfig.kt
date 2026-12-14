@@ -80,7 +80,7 @@ data class StreamConfig(
     val dpi: Int = 160,
     val framingMode: VideoFramingMode = VideoFramingMode.ADAPTIVE,
     val connectionMode: ConnectionMode = ConnectionMode.LOCAL_DISPLAY,
-    val relayBaseUrl: String = "https://stream.remotedroid.app",
+    val relayBaseUrl: String = "",
     val relayRoomId: String = "tesla1",
     val relaySecret: String = "change-me",
     val serverPort: Int = 8443,
@@ -96,5 +96,6 @@ data class StreamConfig(
     val sourceMode: StreamSourceMode = StreamSourceMode.ANDROID_AUTO,
     val leftHandDrive: Boolean = true,
     val nightMode: Boolean = true,
+    val isParked: Boolean = true,
     val enableMediaAudio: Boolean = false
 )

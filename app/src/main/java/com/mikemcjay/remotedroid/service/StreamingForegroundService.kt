@@ -156,7 +156,12 @@ class StreamingForegroundService : Service() {
         RemoteDroidRuntime.attachServiceBridge(
             streamHub = streamHub,
             onTouch = ::handleBrowserTouch,
-            onViewport = ::handleViewportReport
+            onViewport = ::handleViewportReport,
+            onParkedChanged = { parked ->
+                if (RemoteDroidRuntime.config.value.sourceMode == StreamSourceMode.ANDROID_AUTO) {
+                    aapClient.updateParkedState(parked)
+                }
+            }
         )
         observeMetrics()
     }
