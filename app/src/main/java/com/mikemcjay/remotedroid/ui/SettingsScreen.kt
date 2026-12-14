@@ -30,6 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.mikemcjay.remotedroid.BuildConfig
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.VideoFpsPreset
 import com.mikemcjay.remotedroid.data.VideoFramingMode
@@ -429,6 +430,13 @@ fun SettingsScreen(
                 }
             }
         }
+
+        Text(
+            text = "RemoteDroid v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.align(Alignment.CenterHorizontally)
+        )
     }
 }
 

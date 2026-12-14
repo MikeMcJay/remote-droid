@@ -59,4 +59,26 @@ class PlayerViewportMathTest {
         assertEquals(640, topBarTouch.xPx)
         assertEquals(0, topBarTouch.yPx)
     }
+
+    @Test
+    fun portraitAdaptiveDragMapsProportionallyAcrossAxes() {
+        val tr = PlayerViewportMath.computeTransform(
+            viewWidth = 800,
+            viewHeight = 1340,
+            streamWidth = 1920,
+            streamHeight = 1080,
+            activeWidth = 644,
+            activeHeight = 1080,
+            framingMode = VideoFramingMode.ADAPTIVE
+        )
+        assertEquals(1920f / 644f, tr.scaleX, 0.001f)
+        assertEquals(1f, tr.scaleY, 0.001f)
+
+        val start = PlayerViewportMath.mapTouchToActivePixel(200f, 400f, tr, 644, 1080, 0)
+        val end = PlayerViewportMath.mapTouchToActivePixel(600f, 900f, tr, 644, 1080, 0)
+        assertEquals(161, start.xPx)
+        assertEquals(322, start.yPx)
+        assertEquals(482, end.xPx)
+        assertEquals(725, end.yPx)
+    }
 }

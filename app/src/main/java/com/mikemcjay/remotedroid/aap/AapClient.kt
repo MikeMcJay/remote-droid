@@ -11,6 +11,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.mikemcjay.remotedroid.BuildConfig
 import com.mikemcjay.remotedroid.aap.proto.AapProtos
 import com.mikemcjay.remotedroid.data.AapStatus
 import com.mikemcjay.remotedroid.data.StreamConfig
@@ -32,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -75,6 +77,8 @@ class AapClient(
     private val renegotiating = AtomicBoolean(false)
     private val micSessionCounter = AtomicInteger(1)
     private val touchExecutor = Executors.newSingleThreadExecutor()
+    private val pendingMoveTouch = AtomicReference<BrowserTouchEvent?>(null)
+    private val moveTouchScheduled = AtomicBoolean(false)
     private val startedSensorTypes = ConcurrentHashMap.newKeySet<Int>()
 
     @Volatile
@@ -1036,45 +1040,68 @@ class AapClient(
 
     fun sendTouch(event: BrowserTouchEvent) {
         if (!inputChannelReady.get()) return
+        if (event.action == android.view.MotionEvent.ACTION_MOVE) {
+            pendingMoveTouch.set(event)
+            if (moveTouchScheduled.compareAndSet(false, true)) {
+                touchExecutor.execute {
+                    moveTouchScheduled.set(false)
+                    val moveEvent = pendingMoveTouch.getAndSet(null) ?: return@execute
+                    writeTouchPacket(moveEvent)
+                }
+            }
+            return
+        }
+
         touchExecutor.execute {
-            val out = output ?: return@execute
-            val tlsTransport = tls ?: return@execute
-            if (!inputChannelReady.get()) return@execute
-
-            val touchBuilder = AapProtos.TouchEvent.newBuilder()
-                .setAction(event.action)
-                .setActionIndex(event.actionIndex)
-
-            event.pointers.forEach { ptr ->
-                touchBuilder.addPointerData(
-                    AapProtos.Pointer.newBuilder()
-                        .setPointerId(ptr.pointerId)
-                        .setX(ptr.xPx)
-                        .setY(ptr.yPx)
-                        .build()
-                )
+            pendingMoveTouch.getAndSet(null)?.let { latestMove ->
+                writeTouchPacket(latestMove)
             }
+            writeTouchPacket(event)
+        }
+    }
 
-            val inputInd = AapProtos.InputEventIndication.newBuilder()
-                .setTimestamp(System.nanoTime() / 1000L)
-                .setDispChannel(AapProtocol.CH_VIDEO)
-                .setTouchEvent(touchBuilder.build())
-                .build()
-                .toByteArray()
+    private fun writeTouchPacket(event: BrowserTouchEvent) {
+        val out = output ?: return
+        val tlsTransport = tls ?: return
+        if (!inputChannelReady.get()) return
 
-            try {
-                AapProtocol.writePacket(
-                    output = out,
-                    channelId = AapProtocol.CH_INPUT,
-                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
-                    messageId = AapProtocol.MSG_INPUT_EVENT_INDICATION,
-                    body = inputInd,
-                    tls = tlsTransport
-                )
-                onTouchCountIncrement()
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to forward touch event: ${e.message}")
+        val touchBuilder = AapProtos.TouchEvent.newBuilder()
+            .setAction(event.action)
+            .setActionIndex(event.actionIndex)
+
+        event.pointers.forEach { ptr ->
+            touchBuilder.addPointerData(
+                AapProtos.Pointer.newBuilder()
+                    .setPointerId(ptr.pointerId)
+                    .setX(ptr.xPx)
+                    .setY(ptr.yPx)
+                    .build()
+            )
+        }
+
+        val inputInd = AapProtos.InputEventIndication.newBuilder()
+            .setTimestamp(event.timestampUs)
+            .setDispChannel(AapProtocol.CH_VIDEO)
+            .setTouchEvent(touchBuilder.build())
+            .build()
+            .toByteArray()
+
+        try {
+            if (event.action != android.view.MotionEvent.ACTION_MOVE) {
+                val p0 = event.pointers.firstOrNull()
+                Log.d(TAG, "AAP touch action=${event.action} ptr=(${p0?.xPx},${p0?.yPx}) active=${sessionFraming.activeWidth}x${sessionFraming.activeHeight}")
             }
+            AapProtocol.writePacket(
+                output = out,
+                channelId = AapProtocol.CH_INPUT,
+                baseFlags = AapProtocol.FLAG_ENCRYPTED,
+                messageId = AapProtocol.MSG_INPUT_EVENT_INDICATION,
+                body = inputInd,
+                tls = tlsTransport
+            )
+            onTouchCountIncrement()
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to forward touch event: ${e.message}")
         }
     }
 
@@ -1151,8 +1178,8 @@ class AapClient(
             .setLeftHandDriveVehicle(config.leftHandDrive)
             .setHeadunitManufacturer("RemoteDroid")
             .setHeadunitModel("NativeDisplay")
-            .setSwBuild("1.0")
-            .setSwVersion("1.0.0")
+            .setSwBuild(BuildConfig.VERSION_CODE.toString())
+            .setSwVersion(BuildConfig.VERSION_NAME)
             .setCanPlayNativeMediaDuringVr(true)
         if (config.enableMediaAudio) {
             builder.addChannels(
@@ -1209,6 +1236,8 @@ class AapClient(
         sessionStreaming.set(false)
         inputChannelReady.set(false)
         sensorChannelReady.set(false)
+        pendingMoveTouch.set(null)
+        moveTouchScheduled.set(false)
         startedSensorTypes.clear()
         stopMicCapture()
         stopAllAudioOutputTracks()

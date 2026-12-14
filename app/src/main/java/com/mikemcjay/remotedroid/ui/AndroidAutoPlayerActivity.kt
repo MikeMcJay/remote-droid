@@ -9,6 +9,7 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -17,6 +18,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -58,7 +61,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -123,6 +125,7 @@ class AndroidAutoPlayerActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("ClickableViewAccessibility")
 @Composable
 private fun AndroidAutoPlayerScreen(
@@ -133,8 +136,6 @@ private fun AndroidAutoPlayerScreen(
     val state by RemoteDroidRuntime.connectionState.collectAsState()
     val activeHub by RemoteDroidRuntime.activeStreamHubFlow.collectAsState()
     val scope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val hudTapThresholdPx = with(density) { 64.dp.toPx() }
 
     var streamCfg by remember { mutableStateOf(PlayerStreamConfig(framingMode = config.framingMode)) }
     var framingMode by remember { mutableStateOf(config.framingMode) }
@@ -243,7 +244,8 @@ private fun AndroidAutoPlayerScreen(
         }
     }
 
-    // Auto-hide the floating HUD pill 4 seconds after video renders or top-bar interaction
+    // Auto-hide the floating HUD pill 4 seconds after video renders or HUD interaction;
+    // system Back brings the HUD back without colliding with top-screen Android Auto buttons.
     LaunchedEffect(hasFirstFrame, hudInteractionTick) {
         if (!hasFirstFrame) {
             hudVisible = true
@@ -251,6 +253,15 @@ private fun AndroidAutoPlayerScreen(
             hudVisible = true
             delay(4000)
             hudVisible = false
+        }
+    }
+
+    BackHandler {
+        if (hasFirstFrame && !hudVisible) {
+            hudVisible = true
+            hudInteractionTick++
+        } else {
+            onBackToDashboard()
         }
     }
 
@@ -314,9 +325,18 @@ private fun AndroidAutoPlayerScreen(
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                     }
 
-                    setOnTouchListener { _, event ->
-                        if (event.actionMasked == MotionEvent.ACTION_DOWN && event.y < hudTapThresholdPx) {
-                            hudInteractionTick++
+                    setOnTouchListener { view, event ->
+                        val action = when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                view.parent?.requestDisallowInterceptTouchEvent(true)
+                                MotionEvent.ACTION_DOWN
+                            }
+                            MotionEvent.ACTION_MOVE -> MotionEvent.ACTION_MOVE
+                            MotionEvent.ACTION_UP -> MotionEvent.ACTION_UP
+                            MotionEvent.ACTION_POINTER_DOWN -> MotionEvent.ACTION_POINTER_DOWN
+                            MotionEvent.ACTION_POINTER_UP -> MotionEvent.ACTION_POINTER_UP
+                            MotionEvent.ACTION_CANCEL -> MotionEvent.ACTION_UP
+                            else -> return@setOnTouchListener false
                         }
                         val tr = if (viewWidth > 0 && viewHeight > 0) {
                             PlayerViewportMath.computeTransform(
@@ -347,9 +367,10 @@ private fun AndroidAutoPlayerScreen(
                             }
                             RemoteDroidRuntime.dispatchLocalTouch(
                                 BrowserTouchEvent(
-                                    action = event.actionMasked,
+                                    action = action,
                                     actionIndex = event.actionIndex.coerceIn(0, pointers.lastIndex),
-                                    pointers = pointers
+                                    pointers = pointers,
+                                    timestampUs = System.nanoTime() / 1000L
                                 )
                             )
                         }
@@ -421,7 +442,7 @@ private fun AndroidAutoPlayerScreen(
             }
         }
 
-        // Minimal floating HUD bar (auto-hides 4s after video starts; tap top edge to reveal)
+        // Minimal floating HUD bar (auto-hides 4s after video starts; press system Back to reveal)
         AnimatedVisibility(
             visible = hudVisible && hasFirstFrame,
             enter = fadeIn(),
@@ -432,31 +453,37 @@ private fun AndroidAutoPlayerScreen(
         ) {
             ComposeSurface(
                 color = Color(0xCC0F172A),
-                shape = RoundedCornerShape(999.dp),
+                shape = RoundedCornerShape(24.dp),
                 tonalElevation = 4.dp
             ) {
-                Row(
+                FlowRow(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(9.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (state.aapStatus == AapStatus.STREAMING || state.aapStatus == AapStatus.TEST_STREAM) {
-                                    Color(0xFF22C55E)
-                                } else {
-                                    Color(0xFFEAB308)
-                                }
-                            )
-                    )
-                    Text(
-                        text = "${streamCfg.activeWidth}×${streamCfg.activeHeight} • ${currentFps} fps",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White
-                    )
+                    Row(
+                        modifier = Modifier.align(Alignment.CenterVertically),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (state.aapStatus == AapStatus.STREAMING || state.aapStatus == AapStatus.TEST_STREAM) {
+                                        Color(0xFF22C55E)
+                                    } else {
+                                        Color(0xFFEAB308)
+                                    }
+                                )
+                        )
+                        Text(
+                            text = "${streamCfg.activeWidth}×${streamCfg.activeHeight} • ${currentFps} fps",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = Color.White
+                        )
+                    }
                     FilledTonalButton(
                         onClick = {
                             val entries = VideoFramingMode.entries

@@ -20,7 +20,8 @@ data class BrowserTouchPointer(
 data class BrowserTouchEvent(
     val action: Int,
     val actionIndex: Int,
-    val pointers: List<BrowserTouchPointer>
+    val pointers: List<BrowserTouchPointer>,
+    val timestampUs: Long = System.nanoTime() / 1000L
 )
 
 data class ViewportReport(
