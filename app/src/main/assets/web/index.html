@@ -9,6 +9,7 @@
 <body>
     <div id="app">
         <canvas id="video-canvas"></canvas>
+        <video id="rtc-video" autoplay playsinline muted style="display:none;"></video>
 
         <div id="hud" class="hud visible">
             <div class="hud-left">
@@ -36,10 +37,13 @@
 
     <script src="decoder.js"></script>
     <script src="input.js"></script>
+    <script src="webrtc.js"></script>
     <script>
         (function () {
             const appEl = document.getElementById("app");
             const canvas = document.getElementById("video-canvas");
+            const rtcVideo = document.getElementById("rtc-video");
+            const canvasCtx = canvas.getContext("2d", { alpha: false });
             const overlay = document.getElementById("overlay");
             const overlayTitle = document.getElementById("overlay-title");
             const overlayMsg = document.getElementById("overlay-message");
@@ -72,28 +76,176 @@
             let lastReportedWidth = 0;
             let lastReportedHeight = 0;
             let lastReportedMode = null;
+            let activeTransport = "wss";
+            let transportLabel = "Relay";
+            let rtcRenderRafId = null;
+
+            function updateStatsHud(fps, queueSize) {
+                const rttPart = lastRttMs !== null ? " | " + lastRttMs + "ms" : "";
+                const queuePart = queueSize > 0 ? " | q:" + queueSize : "";
+                const modePart = transportLabel ? " | " + transportLabel : "";
+                statsText.textContent = fps + " fps" + rttPart + queuePart + modePart;
+            }
 
             const decoder = new window.RemoteDroidDecoder(canvas, {
                 onReady: function (width, height) {
+                    if (activeTransport === "webrtc") return;
                     overlay.classList.add("hidden");
                     setStatus("connected", "Streaming " + width + "x" + height);
                     scheduleHudHide();
                 },
                 onError: function (msg) {
+                    if (activeTransport === "webrtc") return;
                     showOverlay("Decoder Error", msg, true);
                     setStatus("error", "Decoder Error");
                 },
                 onStats: function (fps, queueSize) {
-                    const rttPart = lastRttMs !== null ? " | " + lastRttMs + "ms" : "";
-                    statsText.textContent = fps + " fps" + rttPart + (queueSize > 0 ? " | q:" + queueSize : "");
+                    if (activeTransport !== "wss") return;
+                    updateStatsHud(fps, queueSize);
                 }
             });
 
-            const inputHandler = new window.RemoteDroidInput(canvas, function (packet) {
+            function sendBinaryPacket(packet) {
+                if (activeTransport === "webrtc" && rtcClient && rtcClient.send(packet)) {
+                    return true;
+                }
                 if (ws && ws.readyState === WebSocket.OPEN) {
                     ws.send(packet);
+                    return true;
+                }
+                return false;
+            }
+
+            function handleBinaryControlMessage(arrayBuffer) {
+                const data = new Uint8Array(arrayBuffer);
+                if (data.length < 1) return;
+
+                const msgType = data[0];
+                if (msgType === 0x01) {
+                    const text = new TextDecoder().decode(data.subarray(1));
+                    try {
+                        const cfg = JSON.parse(text);
+                        const baseW = cfg.width || 1280;
+                        const baseH = cfg.height || 720;
+                        const cropX = cfg.cropX || 0;
+                        const cropY = cfg.cropY || 0;
+                        activeWidth = cfg.activeWidth || baseW;
+                        activeHeight = cfg.activeHeight || baseH;
+                        if (cfg.framingMode && FRAMING_ORDER.indexOf(cfg.framingMode) >= 0) {
+                            currentFramingMode = cfg.framingMode;
+                        }
+                        decoder.setStreamConfig(baseW, baseH, cropX, cropY, activeWidth, activeHeight);
+                        inputHandler.setTargetResolution(activeWidth, activeHeight);
+                        applyFramingLayout();
+                        if (activeTransport === "webrtc") {
+                            setStatus("connected", "P2P Streaming " + activeWidth + "x" + activeHeight);
+                        } else if (decoder.hasRenderedFirstFrame) {
+                            setStatus("connected", "Streaming " + activeWidth + "x" + activeHeight);
+                        }
+                    } catch (err) {
+                        console.warn("Invalid config message", err);
+                    }
+                } else if (msgType === 0x02) {
+                    if (activeTransport !== "wss" || data.length <= 9) return;
+                    const view = new DataView(arrayBuffer, 1, 8);
+                    const hi = view.getUint32(0, false);
+                    const lo = view.getUint32(4, false);
+                    const timestampUs = hi * 4294967296 + lo;
+                    decoder.feedAnnexB(data.subarray(9), timestampUs);
+                } else if (msgType === 0x04) {
+                    const text = new TextDecoder().decode(data.subarray(1));
+                    try {
+                        const status = JSON.parse(text);
+                        if (status.message) {
+                            statusText.textContent = status.message;
+                            if (!overlay.classList.contains("hidden")) {
+                                overlayMsg.textContent = status.message;
+                            }
+                        }
+                    } catch (_) {}
+                } else if (msgType === 0x12 && data.length >= 9) {
+                    const view = new DataView(arrayBuffer, 1, 8);
+                    const sentAt = view.getFloat64(0, false);
+                    lastRttMs = Math.max(0, Math.round(performance.now() - sentAt));
+                }
+            }
+
+            function stopRtcRenderLoop() {
+                if (rtcRenderRafId !== null) {
+                    cancelAnimationFrame(rtcRenderRafId);
+                    rtcRenderRafId = null;
+                }
+            }
+
+            function startRtcRenderLoop() {
+                stopRtcRenderLoop();
+                const drawFrame = function () {
+                    if (activeTransport !== "webrtc") {
+                        rtcRenderRafId = null;
+                        return;
+                    }
+                    if (rtcVideo.readyState >= 2 && rtcVideo.videoWidth > 0 && rtcVideo.videoHeight > 0) {
+                        const streamW = decoder.streamWidth || rtcVideo.videoWidth;
+                        const streamH = decoder.streamHeight || rtcVideo.videoHeight;
+                        const scaleX = rtcVideo.videoWidth / streamW;
+                        const scaleY = rtcVideo.videoHeight / streamH;
+                        const sx = Math.round((decoder.cropX || 0) * scaleX);
+                        const sy = Math.round((decoder.cropY || 0) * scaleY);
+                        const sw = Math.max(1, Math.round((decoder.activeWidth || streamW) * scaleX));
+                        const sh = Math.max(1, Math.round((decoder.activeHeight || streamH) * scaleY));
+                        const targetW = decoder.activeWidth || sw;
+                        const targetH = decoder.activeHeight || sh;
+
+                        if (canvas.width !== targetW || canvas.height !== targetH) {
+                            canvas.width = targetW;
+                            canvas.height = targetH;
+                        }
+                        canvasCtx.drawImage(rtcVideo, sx, sy, sw, sh, 0, 0, targetW, targetH);
+                    }
+                    rtcRenderRafId = requestAnimationFrame(drawFrame);
+                };
+                rtcRenderRafId = requestAnimationFrame(drawFrame);
+            }
+
+            const rtcClient = new window.RemoteDroidWebRtc(rtcVideo, {
+                sendSignaling: function (msg) {
+                    if (ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify(msg));
+                    }
+                },
+                onBinaryMessage: handleBinaryControlMessage,
+                onTransportChange: function (mode, detail) {
+                    activeTransport = mode;
+                    if (ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(JSON.stringify({ type: "transport-state", mode: mode }));
+                    }
+                    if (mode === "webrtc") {
+                        transportLabel = detail || "WebRTC P2P";
+                        decoder.reset();
+                        startRtcRenderLoop();
+                        overlay.classList.add("hidden");
+                        setStatus("connected", "P2P Streaming " + activeWidth + "x" + activeHeight);
+                        scheduleHudHide();
+                    } else {
+                        stopRtcRenderLoop();
+                        transportLabel = "Relay";
+                        decoder.reset();
+                        if (ws && ws.readyState === WebSocket.OPEN) {
+                            setStatus("connecting", "Switching to Cloud Relay...");
+                            if (overlay.classList.contains("hidden")) {
+                                scheduleHudHide();
+                            }
+                        }
+                    }
+                },
+                onStats: function (stats) {
+                    if (activeTransport !== "webrtc") return;
+                    transportLabel = stats.label || "WebRTC P2P";
+                    updateStatsHud(stats.fps || 0, 0);
                 }
             });
+
+            const inputHandler = new window.RemoteDroidInput(canvas, sendBinaryPacket);
 
             function getViewportSize() {
                 const w = Math.max(1, Math.round(appEl.clientWidth || window.innerWidth || 1280));
@@ -131,13 +283,17 @@
                 lastReportedHeight = vp.height;
                 lastReportedMode = currentFramingMode;
 
-                ws.send(JSON.stringify({
+                const payload = JSON.stringify({
                     type: "viewport",
                     width: vp.width,
                     height: vp.height,
                     dpr: window.devicePixelRatio || 1,
                     framingMode: currentFramingMode
-                }));
+                });
+                if (activeTransport === "webrtc" && rtcClient && rtcClient.send(payload)) {
+                    return;
+                }
+                ws.send(payload);
             }
 
             function scheduleViewportSync() {
@@ -205,12 +361,11 @@
             retryBtn.addEventListener("click", connect);
 
             function sendPing() {
-                if (!ws || ws.readyState !== WebSocket.OPEN) return;
                 const buf = new ArrayBuffer(9);
                 const view = new DataView(buf);
                 view.setUint8(0, 0x12);
                 view.setFloat64(1, performance.now(), false);
-                ws.send(buf);
+                sendBinaryPacket(buf);
             }
 
             function connect() {
@@ -227,6 +382,11 @@
                     setStatus("error", "Needs HTTPS");
                     return;
                 }
+
+                stopRtcRenderLoop();
+                rtcClient.close(false);
+                activeTransport = "wss";
+                transportLabel = "Relay";
 
                 if (ws) {
                     try { ws.close(); } catch (_) {}
@@ -256,63 +416,22 @@
                 };
 
                 ws.onmessage = function (event) {
-                    if (!(event.data instanceof ArrayBuffer)) return;
-                    const data = new Uint8Array(event.data);
-                    if (data.length < 1) return;
-
-                    const msgType = data[0];
-                    if (msgType === 0x01) {
-                        // Metadata JSON
-                        const text = new TextDecoder().decode(data.subarray(1));
+                    if (typeof event.data === "string") {
                         try {
-                            const cfg = JSON.parse(text);
-                            const baseW = cfg.width || 1280;
-                            const baseH = cfg.height || 720;
-                            const cropX = cfg.cropX || 0;
-                            const cropY = cfg.cropY || 0;
-                            activeWidth = cfg.activeWidth || baseW;
-                            activeHeight = cfg.activeHeight || baseH;
-                            if (cfg.framingMode && FRAMING_ORDER.indexOf(cfg.framingMode) >= 0) {
-                                currentFramingMode = cfg.framingMode;
-                            }
-                            decoder.setStreamConfig(baseW, baseH, cropX, cropY, activeWidth, activeHeight);
-                            inputHandler.setTargetResolution(activeWidth, activeHeight);
-                            applyFramingLayout();
-                            if (decoder.hasRenderedFirstFrame) {
-                                setStatus("connected", "Streaming " + activeWidth + "x" + activeHeight);
-                            }
-                        } catch (err) {
-                            console.warn("Invalid config message", err);
-                        }
-                    } else if (msgType === 0x02) {
-                        // Video H.264 Annex-B frame: [0x02][8-byte uint64 BE timestamp us][NALUs...]
-                        if (data.length <= 9) return;
-                        const view = new DataView(event.data, 1, 8);
-                        const hi = view.getUint32(0, false);
-                        const lo = view.getUint32(4, false);
-                        const timestampUs = hi * 4294967296 + lo;
-                        decoder.feedAnnexB(data.subarray(9), timestampUs);
-                    } else if (msgType === 0x04) {
-                        // Status JSON
-                        const text = new TextDecoder().decode(data.subarray(1));
-                        try {
-                            const status = JSON.parse(text);
-                            if (status.message) {
-                                statusText.textContent = status.message;
-                                if (!overlay.classList.contains("hidden")) {
-                                    overlayMsg.textContent = status.message;
-                                }
-                            }
+                            const msg = JSON.parse(event.data);
+                            rtcClient.handleSignaling(msg);
                         } catch (_) {}
-                    } else if (msgType === 0x12 && data.length >= 9) {
-                        const view = new DataView(event.data, 1, 8);
-                        const sentAt = view.getFloat64(0, false);
-                        lastRttMs = Math.max(0, Math.round(performance.now() - sentAt));
+                        return;
+                    }
+                    if (event.data instanceof ArrayBuffer) {
+                        handleBinaryControlMessage(event.data);
                     }
                 };
 
                 ws.onclose = function () {
                     clearInterval(pingTimer);
+                    stopRtcRenderLoop();
+                    rtcClient.close(false);
                     setStatus("disconnected", "Disconnected");
                     showOverlay("Disconnected", "Stream connection closed.", true);
                 };

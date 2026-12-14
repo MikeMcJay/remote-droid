@@ -28,13 +28,23 @@ class RelayClient(
     private val streamHub: StreamHub,
     private val onTouchEvent: (BrowserTouchEvent) -> Unit,
     private val onRelayStatusChanged: (RelayStatus, String?) -> Unit,
-    private val onViewportReported: (ViewportReport) -> Unit = {}
+    private val onViewportReported: (ViewportReport) -> Unit = {},
+    private val onSignalingMessage: (String) -> Unit = {}
 ) {
     companion object {
         private const val TAG = "RelayClient"
         private const val SUBSCRIBER_ID = "relay-uplink"
-        private const val DELTA_DROP_QUEUE_BYTES = 256L * 1024L
-        private const val HARD_DROP_QUEUE_BYTES = 1024L * 1024L
+        private const val DELTA_DROP_QUEUE_BYTES = 48L * 1024L
+        private const val HARD_DROP_QUEUE_BYTES = 192L * 1024L
+        private val RELAY_STATE_TYPE_REGEX = Regex(""""type"\s*:\s*"relay-state"""")
+        private val ACTIVE_WSS_VIEWERS_REGEX = Regex(""""activeWssViewers"\s*:\s*(\d+)""")
+
+        /** Parses relay-state notifications without requiring org.json in JVM unit tests. */
+        fun parseActiveWssViewers(text: String): Int? {
+            if (!RELAY_STATE_TYPE_REGEX.containsMatchIn(text)) return null
+            val match = ACTIVE_WSS_VIEWERS_REGEX.find(text) ?: return null
+            return match.groupValues[1].toIntOrNull()
+        }
 
         fun buildIngestWsUrl(baseUrl: String, roomId: String, secret: String): String {
             val trimmed = baseUrl.trim().trimEnd('/')
@@ -76,7 +86,16 @@ class RelayClient(
 
     private var job: Job? = null
     private var senderJob: Job? = null
+    @Volatile
     private var activeWebSocket: WebSocket? = null
+    @Volatile
+    private var activeWssViewers: Int = 1
+    @Volatile
+    private var hybridWebRtcEnabled: Boolean = false
+
+    fun sendText(text: String): Boolean {
+        return activeWebSocket?.send(text) ?: false
+    }
 
     fun start(scope: CoroutineScope, config: StreamConfig) {
         stop()
@@ -84,6 +103,7 @@ class RelayClient(
             onRelayStatusChanged(RelayStatus.ERROR, "Relay URL is blank")
             return
         }
+        hybridWebRtcEnabled = config.connectionMode.usesWebRtc
 
         val ingestUrl = buildIngestWsUrl(config.relayBaseUrl, config.relayRoomId, config.relaySecret)
         job = scope.launch(Dispatchers.IO) {
@@ -110,6 +130,7 @@ class RelayClient(
         val ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 wasConnected = true
+                activeWssViewers = 1
                 Log.i(TAG, "Relay uplink connected to $ingestUrl")
                 onRelayStatusChanged(RelayStatus.CONNECTED, null)
 
@@ -118,11 +139,15 @@ class RelayClient(
                 senderJob = scope.launch(Dispatchers.IO) {
                     try {
                         for (packet in outbound) {
+                            if (hybridWebRtcEnabled && activeWssViewers <= 0 &&
+                                packet.isNotEmpty() && packet[0] == StreamHub.MSG_TYPE_VIDEO
+                            ) {
+                                continue
+                            }
                             val queued = webSocket.queueSize()
                             if (packet.isNotEmpty() && packet[0] == StreamHub.MSG_TYPE_VIDEO && packet.size > 9) {
-                                val annexB = packet.copyOfRange(9, packet.size)
-                                val isConfig = StreamHub.containsCodecConfigNalu(annexB)
-                                val isImportant = StreamHub.containsIdrOrConfigNalu(annexB)
+                                val isConfig = StreamHub.containsCodecConfigNalu(packet, offset = 9)
+                                val isImportant = StreamHub.containsIdrOrConfigNalu(packet, offset = 9)
                                 if (!isImportant && queued > DELTA_DROP_QUEUE_BYTES) {
                                     continue
                                 }
@@ -139,6 +164,16 @@ class RelayClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 StreamHub.parseViewportMessage(text)?.let(onViewportReported)
+                parseActiveWssViewers(text)?.let { count ->
+                    val prev = activeWssViewers
+                    activeWssViewers = count
+                    if (prev <= 0 && count > 0) {
+                        streamHub.getCachedReconnectPackets().forEach { pkt ->
+                            webSocket.send(pkt.toByteString())
+                        }
+                    }
+                }
+                onSignalingMessage(text)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {

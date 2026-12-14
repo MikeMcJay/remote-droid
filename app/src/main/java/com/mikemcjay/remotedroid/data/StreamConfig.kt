@@ -32,9 +32,19 @@ enum class StreamSourceMode(val label: String, val description: String) {
 }
 
 enum class ConnectionMode(val label: String) {
-    DOMAIN_RELAY("Domain Relay (443)"),
+    HYBRID_WEBRTC("Hybrid WebRTC"),
+    DOMAIN_RELAY("Cloud Relay"),
     LOCAL_HOTSPOT("Local Server"),
-    BOTH("Both")
+    BOTH("Both");
+
+    val usesRelay: Boolean
+        get() = this == HYBRID_WEBRTC || this == DOMAIN_RELAY || this == BOTH
+
+    val usesWebRtc: Boolean
+        get() = this == HYBRID_WEBRTC || this == LOCAL_HOTSPOT || this == BOTH
+
+    val usesLocalServer: Boolean
+        get() = this == LOCAL_HOTSPOT || this == BOTH
 }
 
 enum class VideoFramingMode(val label: String, val shortLabel: String, val description: String) {

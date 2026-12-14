@@ -214,7 +214,7 @@
             }
 
             // Backpressure guard for real-time display: drop non-keyframes if decoder falls behind
-            if (!hasIdr && this.decoder.decodeQueueSize > 4) {
+            if (!hasIdr && this.decoder.decodeQueueSize > 1) {
                 return;
             }
 

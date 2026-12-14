@@ -3,11 +3,12 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const RELAY_SECRET = process.env.RELAY_SECRET || "change-me";
-const MAX_VIEWER_BUFFERED_BYTES = 512 * 1024;
+const MAX_VIEWER_BUFFERED_BYTES = 64 * 1024;
 
 // Prefer local ./public inside Docker, or ../app/src/main/assets/web when run from repo
 const WEB_ROOT = fs.existsSync(path.join(__dirname, "public", "index.html"))
@@ -21,7 +22,7 @@ const MIME_TYPES = {
   ".json": "application/json; charset=utf-8",
 };
 
-/** @type {Map<string, { publisher: WebSocket|null, viewers: Set<WebSocket>, cachedConfig: Buffer|null, cachedCodecFrame: Buffer|null, cachedStatus: Buffer|null }>} */
+/** @type {Map<string, { publisher: WebSocket|null, viewers: Map<string, { ws: WebSocket, viewerId: string, relayVideoEnabled: boolean }>, cachedConfig: Buffer|null, cachedCodecFrame: Buffer|null, cachedStatus: Buffer|null }>} */
 const rooms = new Map();
 
 function getOrCreateRoom(roomId) {
@@ -29,7 +30,7 @@ function getOrCreateRoom(roomId) {
   if (!room) {
     room = {
       publisher: null,
-      viewers: new Set(),
+      viewers: new Map(),
       cachedConfig: null,
       cachedCodecFrame: null,
       cachedStatus: null,
@@ -37,6 +38,29 @@ function getOrCreateRoom(roomId) {
     rooms.set(roomId, room);
   }
   return room;
+}
+
+function sendJson(ws, payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload), { binary: false });
+  }
+}
+
+function countActiveWssViewers(room) {
+  let count = 0;
+  for (const viewer of room.viewers.values()) {
+    if (viewer.ws.readyState === WebSocket.OPEN && viewer.relayVideoEnabled) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function notifyRelayState(room) {
+  sendJson(room.publisher, {
+    type: "relay-state",
+    activeWssViewers: countActiveWssViewers(room),
+  });
 }
 
 function containsCodecConfigNalu(annexB) {
@@ -121,7 +145,11 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
-const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+const wss = new WebSocketServer({
+  noServer: true,
+  maxPayload: 16 * 1024 * 1024,
+  perMessageDeflate: false,
+});
 
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
@@ -156,8 +184,36 @@ function handlePublisher(ws, roomId) {
   room.cachedStatus = null;
   console.log(`[room=${roomId}] Publisher connected (viewers=${room.viewers.size})`);
 
+  // Notify newly connected publisher of any viewers already waiting in the room
+  for (const viewer of room.viewers.values()) {
+    if (viewer.ws.readyState === WebSocket.OPEN) {
+      sendJson(ws, { type: "viewer-joined", viewerId: viewer.viewerId });
+    }
+  }
+  notifyRelayState(room);
+
   ws.on("message", (data, isBinary) => {
-    if (!isBinary) return;
+    if (!isBinary) {
+      const text = typeof data === "string" ? data : Buffer.from(data).toString("utf8");
+      try {
+        const msg = JSON.parse(text);
+        if (msg && msg.viewerId) {
+          const target = room.viewers.get(msg.viewerId);
+          if (target && target.ws.readyState === WebSocket.OPEN) {
+            target.ws.send(text, { binary: false });
+          }
+          return;
+        }
+      } catch (_) {}
+
+      for (const viewer of room.viewers.values()) {
+        if (viewer.ws.readyState === WebSocket.OPEN) {
+          viewer.ws.send(text, { binary: false });
+        }
+      }
+      return;
+    }
+
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
     if (buf.length < 1) return;
 
@@ -175,10 +231,11 @@ function handlePublisher(ws, roomId) {
       isImportant = containsIdrOrConfigNalu(annexB);
     }
 
-    for (const viewer of room.viewers) {
-      if (viewer.readyState !== WebSocket.OPEN) continue;
-      if (!isImportant && viewer.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) continue;
-      viewer.send(buf, { binary: true });
+    for (const viewer of room.viewers.values()) {
+      if (viewer.ws.readyState !== WebSocket.OPEN) continue;
+      if (msgType === 0x02 && !viewer.relayVideoEnabled) continue;
+      if (!isImportant && viewer.ws.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) continue;
+      viewer.ws.send(buf, { binary: true });
     }
   });
 
@@ -192,28 +249,58 @@ function handlePublisher(ws, roomId) {
 
 function handleViewer(ws, roomId) {
   const room = getOrCreateRoom(roomId);
-  room.viewers.add(ws);
-  console.log(`[room=${roomId}] Viewer connected (viewers=${room.viewers.size})`);
+  const viewerId = crypto.randomUUID();
+  const entry = { ws, viewerId, relayVideoEnabled: true };
+  room.viewers.set(viewerId, entry);
+  console.log(`[room=${roomId}] Viewer ${viewerId} connected (viewers=${room.viewers.size})`);
 
+  sendJson(ws, { type: "welcome", viewerId });
   if (room.cachedConfig) ws.send(room.cachedConfig, { binary: true });
   if (room.cachedStatus) ws.send(room.cachedStatus, { binary: true });
   if (room.cachedCodecFrame) ws.send(room.cachedCodecFrame, { binary: true });
 
+  sendJson(room.publisher, { type: "viewer-joined", viewerId });
+  notifyRelayState(room);
+
   ws.on("message", (data, isBinary) => {
+    if (!isBinary) {
+      const text = typeof data === "string" ? data : Buffer.from(data).toString("utf8");
+      try {
+        const msg = JSON.parse(text);
+        if (msg && typeof msg === "object") {
+          msg.viewerId = viewerId;
+          if (msg.type === "transport-state") {
+            entry.relayVideoEnabled = msg.mode !== "webrtc";
+            notifyRelayState(room);
+          }
+          if (room.publisher && room.publisher.readyState === WebSocket.OPEN) {
+            room.publisher.send(JSON.stringify(msg), { binary: false });
+          }
+          return;
+        }
+      } catch (_) {}
+      if (room.publisher && room.publisher.readyState === WebSocket.OPEN) {
+        room.publisher.send(text, { binary: false });
+      }
+      return;
+    }
+
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    // Echo RTT ping directly at the relay edge if publisher is idle, or forward touch/viewport
-    if (isBinary && buf.length >= 9 && buf[0] === 0x12) {
+    // Echo RTT ping directly at the relay edge if publisher is idle, or forward touch
+    if (buf.length >= 9 && buf[0] === 0x12) {
       ws.send(buf, { binary: true });
       return;
     }
     if (room.publisher && room.publisher.readyState === WebSocket.OPEN) {
-      room.publisher.send(data, { binary: isBinary });
+      room.publisher.send(buf, { binary: true });
     }
   });
 
   ws.on("close", () => {
-    room.viewers.delete(ws);
-    console.log(`[room=${roomId}] Viewer disconnected (viewers=${room.viewers.size})`);
+    room.viewers.delete(viewerId);
+    console.log(`[room=${roomId}] Viewer ${viewerId} disconnected (viewers=${room.viewers.size})`);
+    sendJson(room.publisher, { type: "viewer-left", viewerId });
+    notifyRelayState(room);
   });
 }
 

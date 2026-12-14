@@ -38,6 +38,7 @@ data class ConnectionState(
     val relayBrowserUrl: String = "",
     val framesSent: Long = 0,
     val touchEventsReceived: Long = 0,
+    val transportStatus: String = "Idle",
     val statusMessage: String = "Ready to start",
     val lastError: String? = null
 )

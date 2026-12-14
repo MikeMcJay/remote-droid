@@ -1,6 +1,16 @@
 package com.mikemcjay.remotedroid.aap
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.mikemcjay.remotedroid.aap.proto.AapProtos
 import com.mikemcjay.remotedroid.data.AapStatus
 import com.mikemcjay.remotedroid.data.StreamConfig
@@ -19,6 +29,7 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,6 +43,7 @@ import kotlinx.coroutines.launch
  * streams H.264 video frames to [StreamHub], and injects touch events back to AA.
  */
 class AapClient(
+    private val context: Context,
     private val streamHub: StreamHub,
     private val onStatusChanged: (AapStatus, String) -> Unit,
     private val onTouchCountIncrement: () -> Unit
@@ -44,10 +56,13 @@ class AapClient(
         private const val BYEBYE_RESPONSE_TIMEOUT_MS = 1200L
         private const val RESTART_SETTLE_DELAY_MS = 2500L
         private const val RENEGOTIATE_COOLDOWN_MS = 5000L
+        private const val MIC_SAMPLE_RATE = 16000
+        private const val MIC_FRAME_BYTES = 1280 // 40ms @ 16kHz 16-bit mono
     }
 
     private var job: Job? = null
     private var pendingFramingJob: Job? = null
+    private var micJob: Job? = null
     private var clientScope: CoroutineScope? = null
     private var socket: Socket? = null
     private var output: OutputStream? = null
@@ -55,10 +70,12 @@ class AapClient(
     private val inputChannelReady = AtomicBoolean(false)
     private val sessionStreaming = AtomicBoolean(false)
     private val renegotiating = AtomicBoolean(false)
+    private val micSessionCounter = AtomicInteger(1)
 
     @Volatile
     private var activeVideoSession = 0
     private val activeAudioSessions = HashMap<Int, Int>()
+    private val audioTracks = HashMap<Int, AudioTrack>()
 
     @Volatile
     private var activeConfig: StreamConfig = StreamConfig()
@@ -562,18 +579,19 @@ class AapClient(
                 sendVideoFocus(out, tls)
             }
             AapProtocol.MSG_MEDIA_WITH_TIMESTAMP -> {
-                if (msg.body.size > 8) {
-                    val tsUs = ByteBuffer.wrap(msg.body, 0, 8).order(ByteOrder.BIG_ENDIAN).long
-                    val h264 = msg.body.copyOfRange(8, msg.body.size)
+                sendAvMediaAck(AapProtocol.CH_VIDEO, activeVideoSession, out, tls)
+                if (msg.payload.size > 10) {
+                    val tsUs = ByteBuffer.wrap(msg.payload, 2, 8).order(ByteOrder.BIG_ENDIAN).long
+                    val h264 = msg.payload.copyOfRange(10, msg.payload.size)
                     streamHub.broadcastVideoFrame(h264, tsUs)
                 }
-                sendAvMediaAck(AapProtocol.CH_VIDEO, activeVideoSession, out, tls)
             }
             AapProtocol.MSG_MEDIA_INDICATION -> {
-                if (msg.body.isNotEmpty()) {
-                    streamHub.broadcastVideoFrame(msg.body, System.nanoTime() / 1000L)
-                }
                 sendAvMediaAck(AapProtocol.CH_VIDEO, activeVideoSession, out, tls)
+                if (msg.payload.size > 2) {
+                    val h264 = msg.payload.copyOfRange(2, msg.payload.size)
+                    streamHub.broadcastVideoFrame(h264, System.nanoTime() / 1000L)
+                }
             }
         }
     }
@@ -594,10 +612,88 @@ class AapClient(
             AapProtocol.MSG_AV_START_INDICATION -> {
                 val startInd = AapProtos.AVChannelStartIndication.parseFrom(msg.body)
                 activeAudioSessions[ch] = startInd.session
+                startAudioOutputTrack(ch, startInd.config)
+            }
+            AapProtocol.MSG_AV_STOP_INDICATION -> {
+                stopAudioOutputTrack(ch)
             }
             AapProtocol.MSG_MEDIA_WITH_TIMESTAMP,
             AapProtocol.MSG_MEDIA_INDICATION -> {
                 sendAvMediaAck(ch, activeAudioSessions[ch] ?: 0, out, tls)
+                val offset = if (msg.messageId == AapProtocol.MSG_MEDIA_WITH_TIMESTAMP) 8 else 0
+                if (msg.body.size > offset) {
+                    val track = synchronized(audioTracks) { audioTracks[ch] }
+                    track?.let {
+                        runCatching {
+                            it.write(msg.body, offset, msg.body.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startAudioOutputTrack(channelId: Int, configIndex: Int) {
+        stopAudioOutputTrack(channelId)
+        val sampleRate = when (channelId) {
+            AapProtocol.CH_AUDIO_GUIDANCE -> if (configIndex == 1) 16000 else 48000
+            else -> 16000
+        }
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(sampleRate / 5 * 2)
+
+        runCatching {
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        // Route via USAGE_MEDIA so Android Auto's TTS AudioMix never re-captures playback,
+                        // allowing Maps/Assistant prompts to play cleanly over Tesla Bluetooth A2DP.
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setBufferSizeInBytes(minBuf * 2)
+                .build()
+            track.play()
+            synchronized(audioTracks) {
+                audioTracks[channelId] = track
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to start audio output track for ch=$channelId: ${err.message}")
+        }
+    }
+
+    private fun stopAudioOutputTrack(channelId: Int) {
+        val track = synchronized(audioTracks) { audioTracks.remove(channelId) } ?: return
+        runCatching {
+            track.pause()
+            track.flush()
+            track.release()
+        }
+    }
+
+    private fun stopAllAudioOutputTracks() {
+        val tracks = synchronized(audioTracks) {
+            val copy = audioTracks.values.toList()
+            audioTracks.clear()
+            copy
+        }
+        tracks.forEach { track ->
+            runCatching {
+                track.pause()
+                track.flush()
+                track.release()
             }
         }
     }
@@ -615,21 +711,134 @@ class AapClient(
                 sendAvSetupResponse(AapProtocol.CH_AUDIO_INPUT, out, tls)
             }
             AapProtocol.MSG_AV_INPUT_OPEN_REQUEST -> {
-                val resp = AapProtos.AVInputOpenResponse.newBuilder()
-                    .setSession(1)
-                    .setValue(0)
-                    .build()
-                    .toByteArray()
-                AapProtocol.writePacket(
-                    output = out,
-                    channelId = AapProtocol.CH_AUDIO_INPUT,
-                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
-                    messageId = AapProtocol.MSG_AV_INPUT_OPEN_RESPONSE,
-                    body = resp,
-                    tls = tls
-                )
+                val req = AapProtos.AVInputOpenRequest.parseFrom(msg.body)
+                if (req.open) {
+                    val hasMic = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!hasMic) {
+                        Log.w(TAG, "AA opened mic channel, but RECORD_AUDIO permission is missing")
+                        sendAvInputOpenResponse(status = 1, session = 0, out = out, tls = tls)
+                        return
+                    }
+                    val sessionId = micSessionCounter.getAndIncrement()
+                    sendAvInputOpenResponse(status = 0, session = sessionId, out = out, tls = tls)
+                    startMicCapture(out, tls)
+                } else {
+                    stopMicCapture()
+                    sendAvInputOpenResponse(status = 0, session = 0, out = out, tls = tls)
+                }
+            }
+            AapProtocol.MSG_AV_STOP_INDICATION -> {
+                stopMicCapture()
             }
         }
+    }
+
+    private fun sendAvInputOpenResponse(
+        status: Int,
+        session: Int,
+        out: OutputStream,
+        tls: AapTlsTransport
+    ) {
+        val resp = AapProtos.AVInputOpenResponse.newBuilder()
+            .setStatus(status)
+            .setSession(session)
+            .build()
+            .toByteArray()
+        AapProtocol.writePacket(
+            output = out,
+            channelId = AapProtocol.CH_AUDIO_INPUT,
+            baseFlags = AapProtocol.FLAG_ENCRYPTED,
+            messageId = AapProtocol.MSG_AV_INPUT_OPEN_RESPONSE,
+            body = resp,
+            tls = tls
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startMicCapture(out: OutputStream, tls: AapTlsTransport) {
+        stopMicCapture()
+        val launchScope = clientScope ?: return
+        micJob = launchScope.launch(Dispatchers.IO) {
+            val minBuf = AudioRecord.getMinBufferSize(
+                MIC_SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(MIC_FRAME_BYTES * 2)
+
+            var recorder: AudioRecord? = null
+            try {
+                recorder = createMicRecorder(minBuf) ?: run {
+                    Log.w(TAG, "Unable to initialize AudioRecord for AA microphone")
+                    return@launch
+                }
+                recorder.startRecording()
+                Log.i(TAG, "Started AAP microphone capture (16kHz mono)")
+
+                val pcm = ByteArray(MIC_FRAME_BYTES)
+                while (isActive && socket?.isClosed == false && output === out) {
+                    val read = recorder.read(pcm, 0, pcm.size)
+                    if (read > 0) {
+                        val packet = ByteArray(8 + read)
+                        ByteBuffer.wrap(packet, 0, 8)
+                            .order(ByteOrder.BIG_ENDIAN)
+                            .putLong(System.nanoTime() / 1000L)
+                        System.arraycopy(pcm, 0, packet, 8, read)
+                        AapProtocol.writePacket(
+                            output = out,
+                            channelId = AapProtocol.CH_AUDIO_INPUT,
+                            baseFlags = AapProtocol.FLAG_ENCRYPTED,
+                            messageId = AapProtocol.MSG_MEDIA_WITH_TIMESTAMP,
+                            body = packet,
+                            tls = tls
+                        )
+                    } else if (read < 0) {
+                        Log.w(TAG, "AudioRecord read error: $read")
+                        break
+                    }
+                }
+            } catch (e: Exception) {
+                Log.d(TAG, "Mic capture stopped: ${e.message}")
+            } finally {
+                runCatching { recorder?.stop() }
+                runCatching { recorder?.release() }
+                Log.i(TAG, "Stopped AAP microphone capture")
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createMicRecorder(bufferSize: Int): AudioRecord? {
+        val format = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(MIC_SAMPLE_RATE)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            val rec = runCatching {
+                AudioRecord.Builder()
+                    .setAudioSource(source)
+                    .setAudioFormat(format)
+                    .setBufferSizeInBytes(bufferSize)
+                    .build()
+            }.getOrNull()
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                return rec
+            }
+            runCatching { rec?.release() }
+        }
+        return null
+    }
+
+    private fun stopMicCapture() {
+        micJob?.cancel()
+        micJob = null
     }
 
     private fun sendAvSetupResponse(channelId: Int, out: OutputStream, tls: AapTlsTransport) {
@@ -878,6 +1087,8 @@ class AapClient(
     private fun closeSocket() {
         sessionStreaming.set(false)
         inputChannelReady.set(false)
+        stopMicCapture()
+        stopAllAudioOutputTracks()
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         output = null

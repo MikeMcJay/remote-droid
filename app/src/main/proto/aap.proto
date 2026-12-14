@@ -164,8 +164,8 @@ message AVInputOpenRequest {
 }
 
 message AVInputOpenResponse {
-  required int32 session = 1;
-  required uint32 value = 2; // 0 = OK
+  required int32 status = 1; // 0 = OK
+  required uint32 session = 2;
 }
 
 message VideoFocusRequest {

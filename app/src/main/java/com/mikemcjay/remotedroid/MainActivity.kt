@@ -90,7 +90,7 @@ fun RemoteDroidApp() {
     }
 
     val startPipelineWithPermissions: () -> Unit = {
-        val needsVpn = config.enableLocalVpn && config.connectionMode != ConnectionMode.DOMAIN_RELAY
+        val needsVpn = config.enableLocalVpn && config.connectionMode.usesLocalServer
         if (needsVpn) {
             val vpnIntent = VpnService.prepare(context)
             if (vpnIntent != null) {
@@ -103,18 +103,28 @@ fun RemoteDroidApp() {
         }
     }
 
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
     ) {
         startPipelineWithPermissions()
     }
 
     val onStartClicked: () -> Unit = {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        val needed = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            permissionLauncher.launch(needed.toTypedArray())
         } else {
             startPipelineWithPermissions()
         }

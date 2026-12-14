@@ -12,6 +12,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -64,6 +66,7 @@ import com.mikemcjay.remotedroid.data.RelayStatus
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.StreamSourceMode
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     config: StreamConfig,
@@ -160,11 +163,16 @@ fun DashboardScreen(
                 }
 
                 // Connection transport quick switcher
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    listOf(ConnectionMode.DOMAIN_RELAY, ConnectionMode.LOCAL_HOTSPOT).forEach { mode ->
+                    listOf(
+                        ConnectionMode.HYBRID_WEBRTC,
+                        ConnectionMode.DOMAIN_RELAY,
+                        ConnectionMode.LOCAL_HOTSPOT
+                    ).forEach { mode ->
                         FilterChip(
                             selected = config.connectionMode == mode,
                             onClick = { if (!isRunning) onSelectConnectionMode(mode) },
@@ -327,6 +335,7 @@ fun DashboardScreen(
                 )
                 MetricRow("Video Preset", "${config.resolution.label} @ ${config.fps.label}")
                 MetricRow("Source State", state.aapStatus.label, highlight = state.aapStatus == AapStatus.STREAMING || state.aapStatus == AapStatus.TEST_STREAM)
+                MetricRow("Active Transport", state.transportStatus, highlight = state.transportStatus.startsWith("WebRTC P2P"))
                 MetricRow("Domain Relay", state.relayStatus.label, highlight = state.relayStatus == RelayStatus.CONNECTED)
                 MetricRow("Local VPN Bridge", if (state.vpnActive) "Active (${config.vpnVirtualAddress})" else "Inactive")
                 MetricRow("Browser Clients", "${state.connectedClients} connected")

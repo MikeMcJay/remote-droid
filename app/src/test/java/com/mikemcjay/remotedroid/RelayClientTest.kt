@@ -2,6 +2,7 @@ package com.mikemcjay.remotedroid
 
 import com.mikemcjay.remotedroid.server.RelayClient
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RelayClientTest {
@@ -28,5 +29,12 @@ class RelayClientTest {
             "https://stream.example.com/?room=tesla1",
             RelayClient.buildBrowserUrl("stream.example.com", "tesla1")
         )
+    }
+
+    @Test
+    fun parsesRelayStateActiveWssViewers() {
+        assertEquals(0, RelayClient.parseActiveWssViewers("""{"type":"relay-state","activeWssViewers":0}"""))
+        assertEquals(2, RelayClient.parseActiveWssViewers("""{"activeWssViewers": 2, "type": "relay-state"}"""))
+        assertNull(RelayClient.parseActiveWssViewers("""{"type":"viewer-joined","viewerId":"abc"}"""))
     }
 }

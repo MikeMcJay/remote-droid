@@ -26,25 +26,52 @@ import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class WebServer(
     private val context: Context,
     private val streamHub: StreamHub,
     private val certManager: TlsCertificateManager,
     private val onTouchEvent: (BrowserTouchEvent) -> Unit,
-    private val onViewportReported: (ViewportReport) -> Unit = {}
+    private val onViewportReported: (ViewportReport) -> Unit = {},
+    private val onSignalingMessage: (String) -> Unit = {}
 ) {
     companion object {
         private const val TAG = "RemoteDroidWebServer"
+        private val VIEWER_ID_REGEX = Regex(""""viewerId"\s*:\s*"([^"]+)"""")
     }
 
+    private data class LocalViewer(
+        val id: String,
+        val textOutbound: Channel<String> = Channel(capacity = 32),
+        @Volatile var relayVideoEnabled: Boolean = true
+    )
+
     private var engine: ApplicationEngine? = null
+    private val viewers = ConcurrentHashMap<String, LocalViewer>()
 
     @Volatile
     private var activeConfig: StreamConfig = StreamConfig()
+
+    fun sendText(text: String): Boolean {
+        if (viewers.isEmpty()) return false
+        val targetId = VIEWER_ID_REGEX.find(text)?.groupValues?.get(1)
+        if (!targetId.isNullOrBlank()) {
+            return viewers[targetId]?.textOutbound?.trySend(text)?.isSuccess == true
+        }
+        var sent = false
+        viewers.values.forEach { viewer ->
+            if (viewer.textOutbound.trySend(text).isSuccess) {
+                sent = true
+            }
+        }
+        return sent
+    }
 
     fun start(config: StreamConfig, hotspotIps: List<String>) {
         stop()
@@ -100,23 +127,47 @@ class WebServer(
                     get("/input.js") {
                         serveAsset(call, "web/input.js", ContentType.Application.JavaScript)
                     }
+                    get("/webrtc.js") {
+                        serveAsset(call, "web/webrtc.js", ContentType.Application.JavaScript)
+                    }
                     get("/health") {
                         call.respondText("OK", ContentType.Text.Plain)
                     }
 
                     webSocket("/ws") {
                         val clientId = UUID.randomUUID().toString()
+                        val viewer = LocalViewer(id = clientId)
+                        viewers[clientId] = viewer
                         val outbound = streamHub.subscribe(clientId)
                         Log.i(TAG, "Browser client connected: $clientId")
+
+                        viewer.textOutbound.trySend("""{"type":"welcome","viewerId":"$clientId"}""")
+                        onSignalingMessage("""{"type":"viewer-joined","viewerId":"$clientId"}""")
 
                         val senderJob = launch(Dispatchers.IO) {
                             try {
                                 for (packet in outbound) {
+                                    if (!viewer.relayVideoEnabled &&
+                                        packet.isNotEmpty() && packet[0] == StreamHub.MSG_TYPE_VIDEO
+                                    ) {
+                                        continue
+                                    }
                                     send(Frame.Binary(true, packet))
                                 }
                             } catch (_: CancellationException) {
                             } catch (e: Exception) {
                                 Log.w(TAG, "Sender error for $clientId: ${e.message}")
+                            }
+                        }
+
+                        val textSenderJob = launch(Dispatchers.IO) {
+                            try {
+                                for (msg in viewer.textOutbound) {
+                                    send(Frame.Text(msg))
+                                }
+                            } catch (_: CancellationException) {
+                            } catch (e: Exception) {
+                                Log.w(TAG, "Signaling sender error for $clientId: ${e.message}")
                             }
                         }
 
@@ -138,8 +189,28 @@ class WebServer(
                                         }
                                     }
                                     is Frame.Text -> {
-                                        StreamHub.parseViewportMessage(frame.readText())
+                                        val text = frame.readText()
+                                        StreamHub.parseViewportMessage(text)
                                             ?.let(onViewportReported)
+                                        val json = runCatching { JSONObject(text) }.getOrNull()
+                                        if (json != null) {
+                                            val type = json.optString("type")
+                                            if (type == "transport-state") {
+                                                val wasEnabled = viewer.relayVideoEnabled
+                                                val enableWss = json.optString("mode") != "webrtc"
+                                                viewer.relayVideoEnabled = enableWss
+                                                if (!wasEnabled && enableWss) {
+                                                    streamHub.getCachedReconnectPackets().forEach { pkt ->
+                                                        send(Frame.Binary(true, pkt))
+                                                    }
+                                                }
+                                                json.put("viewerId", clientId)
+                                                onSignalingMessage(json.toString())
+                                            } else if (type.startsWith("rtc-")) {
+                                                json.put("viewerId", clientId)
+                                                onSignalingMessage(json.toString())
+                                            }
+                                        }
                                     }
                                     else -> Unit
                                 }
@@ -148,7 +219,11 @@ class WebServer(
                             Log.d(TAG, "Client $clientId disconnected: ${e.message}")
                         } finally {
                             senderJob.cancel()
+                            textSenderJob.cancel()
+                            viewer.textOutbound.close()
+                            viewers.remove(clientId)
                             streamHub.unsubscribe(clientId)
+                            onSignalingMessage("""{"type":"viewer-left","viewerId":"$clientId"}""")
                             Log.i(TAG, "Browser client removed: $clientId")
                         }
                     }
@@ -176,6 +251,8 @@ class WebServer(
 
     fun stop() {
         try {
+            viewers.values.forEach { it.textOutbound.close() }
+            viewers.clear()
             engine?.stop(gracePeriodMillis = 250, timeoutMillis = 1000)
         } catch (e: Exception) {
             Log.w(TAG, "Error stopping Ktor engine: ${e.message}")

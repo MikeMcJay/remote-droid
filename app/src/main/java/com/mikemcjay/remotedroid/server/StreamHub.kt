@@ -61,6 +61,7 @@ class StreamHub {
         private const val MIN_ACTIVE_WIDTH_PX = 320
         private const val MIN_ACTIVE_HEIGHT_PX = 240
         private const val NEGLIGIBLE_MARGIN_PX = 8
+        private const val SUBSCRIBER_QUEUE_CAPACITY = 8
 
         private val VIEWPORT_WIDTH_REGEX = Regex("\"width\"\\s*:\\s*(\\d+)")
         private val VIEWPORT_HEIGHT_REGEX = Regex("\"height\"\\s*:\\s*(\\d+)")
@@ -186,30 +187,14 @@ class StreamHub {
             )
         }
 
-        fun containsIdrOrConfigNalu(annexB: ByteArray): Boolean {
-            var i = 0
-            while (i + 3 < annexB.size) {
-                val scLen = when {
-                    i + 4 < annexB.size && annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte() &&
-                        annexB[i + 2] == 0.toByte() && annexB[i + 3] == 1.toByte() -> 4
-                    annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte() && annexB[i + 2] == 1.toByte() -> 3
-                    else -> 0
-                }
-                if (scLen > 0) {
-                    val naluType = annexB[i + scLen].toInt() and 0x1F
-                    if (naluType == 5 || naluType == 7 || naluType == 8) {
-                        return true
-                    }
-                    i += scLen + 1
-                } else {
-                    i++
-                }
-            }
-            return false
-        }
+        fun containsIdrOrConfigNalu(annexB: ByteArray, offset: Int = 0): Boolean =
+            containsNaluType(annexB, offset, includeIdr = true)
 
-        fun containsCodecConfigNalu(annexB: ByteArray): Boolean {
-            var i = 0
+        fun containsCodecConfigNalu(annexB: ByteArray, offset: Int = 0): Boolean =
+            containsNaluType(annexB, offset, includeIdr = false)
+
+        private fun containsNaluType(annexB: ByteArray, offset: Int, includeIdr: Boolean): Boolean {
+            var i = offset.coerceAtLeast(0)
             while (i + 3 < annexB.size) {
                 val scLen = when {
                     i + 4 < annexB.size && annexB[i] == 0.toByte() && annexB[i + 1] == 0.toByte() &&
@@ -219,7 +204,7 @@ class StreamHub {
                 }
                 if (scLen > 0) {
                     val naluType = annexB[i + scLen].toInt() and 0x1F
-                    if (naluType == 7 || naluType == 8) {
+                    if (naluType == 7 || naluType == 8 || (includeIdr && naluType == 5)) {
                         return true
                     }
                     i += scLen + 1
@@ -251,10 +236,34 @@ class StreamHub {
     var activeFraming: VideoFramingGeometry = VideoFramingGeometry(1280, 720)
         private set
 
+    @Volatile
+    private var encodedFrameListener: ((ByteArray, Long, Boolean, Boolean) -> Unit)? = null
+
+    @Volatile
+    private var controlPacketListener: ((ByteArray) -> Unit)? = null
+
     private val frameCounter = AtomicLong(0L)
 
+    fun setWebRtcListeners(
+        onEncodedFrame: ((annexB: ByteArray, timestampUs: Long, isImportant: Boolean, isCodecConfig: Boolean) -> Unit)?,
+        onControlPacket: ((ByteArray) -> Unit)?
+    ) {
+        encodedFrameListener = onEncodedFrame
+        controlPacketListener = onControlPacket
+        if (onControlPacket != null) {
+            cachedConfigPacket?.let(onControlPacket)
+            cachedStatusPacket?.let(onControlPacket)
+        }
+    }
+
+    fun getCachedReconnectPackets(): List<ByteArray> = buildList {
+        cachedConfigPacket?.let(::add)
+        cachedStatusPacket?.let(::add)
+        cachedCodecConfigFrame?.let(::add)
+    }
+
     fun subscribe(clientId: String): Channel<ByteArray> {
-        val channel = Channel<ByteArray>(capacity = 32)
+        val channel = Channel<ByteArray>(capacity = SUBSCRIBER_QUEUE_CAPACITY)
         subscribers[clientId] = channel
         _clientCount.value = subscribers.size
         cachedConfigPacket?.let { channel.trySend(it) }
@@ -320,22 +329,34 @@ class StreamHub {
         ByteBuffer.wrap(packet, 1, 8).order(ByteOrder.BIG_ENDIAN).putLong(timestampUs)
         System.arraycopy(annexB, 0, packet, 9, annexB.size)
 
-        if (containsCodecConfigNalu(annexB)) {
+        val hasCodecConfig = containsCodecConfigNalu(annexB)
+        if (hasCodecConfig) {
             cachedCodecConfigFrame = packet
         }
 
         val isImportant = containsIdrOrConfigNalu(annexB)
+        encodedFrameListener?.invoke(annexB, timestampUs, isImportant, hasCodecConfig)
+
         if (subscribers.isNotEmpty()) {
             subscribers.values.forEach { ch ->
-                if (isImportant) {
-                    ch.trySend(packet)
-                } else {
-                    // Only send delta frames if queue is healthy
-                    ch.trySend(packet)
-                }
+                sendWithRealTimeBackpressure(ch, packet, isImportant)
             }
             _framesSent.value = frameCounter.incrementAndGet()
         }
+    }
+
+    private fun sendWithRealTimeBackpressure(
+        ch: Channel<ByteArray>,
+        packet: ByteArray,
+        isImportant: Boolean
+    ) {
+        if (ch.trySend(packet).isSuccess) return
+        if (!isImportant) return
+        // Flush stale buffered delta frames so keyframes are never dropped on slow uplinks.
+        repeat(SUBSCRIBER_QUEUE_CAPACITY) {
+            if (ch.tryReceive().isFailure) return@repeat
+        }
+        ch.trySend(packet)
     }
 
     fun clearVideoCache() {
@@ -346,5 +367,6 @@ class StreamHub {
 
     private fun broadcastControl(packet: ByteArray) {
         subscribers.values.forEach { it.trySend(packet) }
+        controlPacketListener?.invoke(packet)
     }
 }

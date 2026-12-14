@@ -1,5 +1,6 @@
 package com.mikemcjay.remotedroid.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,12 +8,15 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.mikemcjay.remotedroid.MainActivity
 import com.mikemcjay.remotedroid.R
 import com.mikemcjay.remotedroid.aap.AapClient
@@ -29,6 +33,7 @@ import com.mikemcjay.remotedroid.server.RelayClient
 import com.mikemcjay.remotedroid.server.StreamHub
 import com.mikemcjay.remotedroid.server.TestStreamGenerator
 import com.mikemcjay.remotedroid.server.TlsCertificateManager
+import com.mikemcjay.remotedroid.server.WebRtcManager
 import com.mikemcjay.remotedroid.server.VideoFramingGeometry
 import com.mikemcjay.remotedroid.server.ViewportReport
 import com.mikemcjay.remotedroid.server.WebServer
@@ -76,6 +81,7 @@ class StreamingForegroundService : Service() {
     private lateinit var certManager: TlsCertificateManager
     private lateinit var webServer: WebServer
     private lateinit var relayClient: RelayClient
+    private lateinit var webRtcManager: WebRtcManager
     private lateinit var aapClient: AapClient
     private lateinit var testGenerator: TestStreamGenerator
 
@@ -95,6 +101,7 @@ class StreamingForegroundService : Service() {
         certManager = TlsCertificateManager(applicationContext)
         testGenerator = TestStreamGenerator(streamHub)
         aapClient = AapClient(
+            context = applicationContext,
             streamHub = streamHub,
             onStatusChanged = { aapStatus, msg ->
                 RemoteDroidRuntime.updateState {
@@ -112,7 +119,8 @@ class StreamingForegroundService : Service() {
             streamHub = streamHub,
             certManager = certManager,
             onTouchEvent = ::handleBrowserTouch,
-            onViewportReported = ::handleViewportReport
+            onViewportReported = ::handleViewportReport,
+            onSignalingMessage = { msg -> webRtcManager.handleSignalingMessage(msg) }
         )
 
         relayClient = RelayClient(
@@ -126,7 +134,23 @@ class StreamingForegroundService : Service() {
                     )
                 }
             },
-            onViewportReported = ::handleViewportReport
+            onViewportReported = ::handleViewportReport,
+            onSignalingMessage = { msg -> webRtcManager.handleSignalingMessage(msg) }
+        )
+
+        webRtcManager = WebRtcManager(
+            context = applicationContext,
+            streamHub = streamHub,
+            sendSignalingText = { json ->
+                val sentLocal = webServer.sendText(json)
+                val sentRelay = relayClient.sendText(json)
+                sentLocal || sentRelay
+            },
+            onTouchEvent = ::handleBrowserTouch,
+            onViewportReported = ::handleViewportReport,
+            onTransportStatusChanged = { transport ->
+                RemoteDroidRuntime.updateState { it.copy(transportStatus = transport) }
+            }
         )
 
         observeMetrics()
@@ -212,7 +236,22 @@ class StreamingForegroundService : Service() {
                 stopSelf()
             }
             ACTION_START, null -> {
-                startForeground(NOTIFICATION_ID, buildNotification("Starting RemoteDroid stream..."))
+                val notification = buildNotification("Starting RemoteDroid stream...")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val hasMic = ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    val fgsType = if (hasMic) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    } else {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                    }
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
                 startPipeline(RemoteDroidRuntime.config.value)
             }
         }
@@ -239,10 +278,9 @@ class StreamingForegroundService : Service() {
         val ipList = addresses.map { it.ipAddress }
         val preferredIp = addresses.firstOrNull()?.ipAddress ?: config.vpnVirtualAddress
 
-        val startLocal = config.connectionMode == ConnectionMode.LOCAL_HOTSPOT ||
-            config.connectionMode == ConnectionMode.BOTH
-        val startRelay = config.connectionMode == ConnectionMode.DOMAIN_RELAY ||
-            config.connectionMode == ConnectionMode.BOTH
+        val startLocal = config.connectionMode.usesLocalServer
+        val startRelay = config.connectionMode.usesRelay
+        val startWebRtc = config.connectionMode.usesWebRtc
 
         if (startLocal && config.enableLocalVpn) {
             if (VpnService.prepare(this) == null) {
@@ -267,8 +305,18 @@ class StreamingForegroundService : Service() {
                 if (startLocal) {
                     webServer.start(config, ipList)
                 }
+                if (startWebRtc) {
+                    webRtcManager.start(config)
+                }
                 if (startRelay) {
                     relayClient.start(scope, config)
+                }
+
+                val initialTransport = when {
+                    startWebRtc -> "Hybrid WebRTC (Negotiating)"
+                    startRelay -> "Cloud Relay (WSS)"
+                    startLocal -> "Local HTTPS"
+                    else -> "Idle"
                 }
 
                 val primaryUrl = if (startLocal) "https://$preferredIp:${config.serverPort}" else ""
@@ -294,6 +342,7 @@ class StreamingForegroundService : Service() {
                         httpTestUrl = httpTestUrl,
                         domainUrl = domainUrl,
                         relayBrowserUrl = relayBrowserUrl,
+                        transportStatus = initialTransport,
                         statusMessage = if (displayUrl.isNotBlank()) "Streaming ready: $displayUrl" else "Streaming active"
                     )
                 }
@@ -346,6 +395,7 @@ class StreamingForegroundService : Service() {
     private fun stopPipelineComponentsOnly() {
         aapClient.stop()
         testGenerator.stop()
+        webRtcManager.stop()
         relayClient.stop()
         webServer.stop()
     }
@@ -361,6 +411,7 @@ class StreamingForegroundService : Service() {
                 serviceStatus = PipelineStatus.STOPPED,
                 aapStatus = AapStatus.DISCONNECTED,
                 relayStatus = RelayStatus.DISABLED,
+                transportStatus = "Idle",
                 serverActive = false,
                 vpnActive = false,
                 connectedClients = 0,

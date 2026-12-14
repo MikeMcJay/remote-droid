@@ -90,6 +90,7 @@ dependencies {
     implementation(libs.protobuf.javalite)
     implementation(libs.zxing.core)
     implementation(libs.okhttp)
+    implementation(libs.webrtc.android)
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)

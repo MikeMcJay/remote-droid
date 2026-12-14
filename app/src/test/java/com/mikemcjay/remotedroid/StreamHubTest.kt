@@ -3,6 +3,8 @@ package com.mikemcjay.remotedroid
 import com.mikemcjay.remotedroid.data.VideoFramingMode
 import com.mikemcjay.remotedroid.server.StreamHub
 import com.mikemcjay.remotedroid.server.VideoFramingGeometry
+import com.mikemcjay.remotedroid.server.WebRtcManager
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -159,5 +161,77 @@ class StreamHubTest {
         assertNull(noMode!!.framingMode)
 
         assertNull(StreamHub.parseViewportMessage("""{"type":"other","width":100,"height":100}"""))
+    }
+
+    @Test
+    fun extractsSpsAndPpsPrefixWithFourByteStartCodes() {
+        val mixed = byteArrayOf(
+            0, 0, 1, 0x67, 0x42, 0xE0.toByte(), 0x1F,
+            0, 0, 0, 1, 0x68, 0xCE.toByte(),
+            0, 0, 0, 1, 0x65, 0x88.toByte(), 0x01
+        )
+        val extracted = WebRtcManager.extractSpsPpsPrefix(mixed)
+        assertNotNull(extracted)
+        assertArrayEquals(
+            byteArrayOf(
+                0, 0, 0, 1, 0x67, 0x42, 0xE0.toByte(), 0x1F,
+                0, 0, 0, 1, 0x68, 0xCE.toByte()
+            ),
+            extracted
+        )
+
+        val deltaOnly = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x22)
+        assertNull(WebRtcManager.extractSpsPpsPrefix(deltaOnly))
+    }
+
+    @Test
+    fun returnsCachedReconnectPacketsInExpectedOrder() {
+        val hub = StreamHub()
+        hub.updateStreamConfig(1280, 720, 60, "test")
+        hub.updateStatus("Streaming", aapConnected = true)
+        hub.broadcastVideoFrame(byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88.toByte()), 1000L)
+
+        val packets = hub.getCachedReconnectPackets()
+        assertEquals(3, packets.size)
+        assertEquals(StreamHub.MSG_TYPE_CONFIG, packets[0][0])
+        assertEquals(StreamHub.MSG_TYPE_STATUS, packets[1][0])
+        assertEquals(StreamHub.MSG_TYPE_VIDEO, packets[2][0])
+    }
+
+    @Test
+    fun detectsVideoSliceNalusVsCodecConfigOnly() {
+        val configOnly = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE.toByte())
+        val idr = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte())
+        val delta = byteArrayOf(0, 0, 1, 0x41, 0x9A.toByte())
+
+        assertFalse(WebRtcManager.containsVideoSliceNalu(configOnly))
+        assertTrue(WebRtcManager.containsVideoSliceNalu(idr))
+        assertTrue(WebRtcManager.containsVideoSliceNalu(delta))
+    }
+
+    @Test
+    fun inspectsNalusWithOffsetAndFlushesStaleFramesForKeyframe() {
+        val hub = StreamHub()
+        val ch = hub.subscribe("slow-viewer")
+
+        // Fill subscriber capacity with delta frames
+        val delta = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte())
+        repeat(12) { idx ->
+            hub.broadcastVideoFrame(delta, 1000L + idx)
+        }
+
+        // Next IDR keyframe should flush stale backlog rather than being dropped
+        val idr = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte(), 0x84.toByte())
+        hub.broadcastVideoFrame(idr, 9999L)
+
+        var sawIdr = false
+        while (true) {
+            val pkt = ch.tryReceive().getOrNull() ?: break
+            if (StreamHub.containsIdrOrConfigNalu(pkt, offset = 9)) {
+                sawIdr = true
+                assertFalse(StreamHub.containsCodecConfigNalu(pkt, offset = 9))
+            }
+        }
+        assertTrue(sawIdr)
     }
 }

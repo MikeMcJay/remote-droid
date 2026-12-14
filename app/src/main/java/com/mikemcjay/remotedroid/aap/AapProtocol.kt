@@ -1,7 +1,6 @@
 package com.mikemcjay.remotedroid.aap
 
 import java.io.ByteArrayOutputStream
-import java.io.DataInputStream
 import java.io.EOFException
 import java.io.InputStream
 import java.io.OutputStream
@@ -98,10 +97,18 @@ object AapProtocol {
             get() = if (payload.size > 2) payload.copyOfRange(2, payload.size) else ByteArray(0)
     }
 
+    private fun readExact(input: InputStream, dest: ByteArray, length: Int) {
+        var offset = 0
+        while (offset < length) {
+            val read = input.read(dest, offset, length - offset)
+            if (read < 0) throw EOFException("Unexpected end of AAP stream")
+            offset += read
+        }
+    }
+
     fun readRawFrame(input: InputStream): Frame {
-        val dis = DataInputStream(input)
         val header = ByteArray(4)
-        dis.readFully(header)
+        readExact(input, header, 4)
 
         val channelId = header[0].toInt() and 0xFF
         val flags = header[1].toInt() and 0xFF
@@ -111,14 +118,14 @@ object AapProtocol {
         val isLast = (flags and FLAG_LAST) != 0
         val totalSize: Int? = if (isFirst && !isLast) {
             val sizeBuf = ByteArray(4)
-            dis.readFully(sizeBuf)
+            readExact(input, sizeBuf, 4)
             ByteBuffer.wrap(sizeBuf).order(ByteOrder.BIG_ENDIAN).int
         } else {
             null
         }
 
         val payload = ByteArray(length)
-        dis.readFully(payload)
+        readExact(input, payload, length)
         return Frame(channelId, flags, payload, totalSize)
     }
 
