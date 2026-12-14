@@ -171,6 +171,14 @@ fun SettingsScreen(
                     enabled = !lockedWhileRunning,
                     onCheckedChange = { checked -> onUpdateConfig { it.copy(leftHandDrive = checked) } }
                 )
+
+                ToggleSettingRow(
+                    title = "Play Media Audio in App",
+                    subtitle = "Enable on standalone tablets; leave off when using Bluetooth A2DP to car speakers",
+                    checked = config.enableMediaAudio,
+                    enabled = !lockedWhileRunning,
+                    onCheckedChange = { checked -> onUpdateConfig { it.copy(enableMediaAudio = checked) } }
+                )
             }
         }
 

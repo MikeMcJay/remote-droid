@@ -153,6 +153,11 @@ class StreamingForegroundService : Service() {
             }
         )
 
+        RemoteDroidRuntime.attachServiceBridge(
+            streamHub = streamHub,
+            onTouch = ::handleBrowserTouch,
+            onViewport = ::handleViewportReport
+        )
         observeMetrics()
     }
 
@@ -313,6 +318,7 @@ class StreamingForegroundService : Service() {
                 }
 
                 val initialTransport = when {
+                    config.connectionMode.usesLocalDisplay -> "On-Device Native Player"
                     startWebRtc -> "Hybrid WebRTC (Negotiating)"
                     startRelay -> "Cloud Relay (WSS)"
                     startLocal -> "Local HTTPS"
@@ -343,10 +349,20 @@ class StreamingForegroundService : Service() {
                         domainUrl = domainUrl,
                         relayBrowserUrl = relayBrowserUrl,
                         transportStatus = initialTransport,
-                        statusMessage = if (displayUrl.isNotBlank()) "Streaming ready: $displayUrl" else "Streaming active"
+                        statusMessage = when {
+                            config.connectionMode.usesLocalDisplay -> "Android Auto On-Device Player active"
+                            displayUrl.isNotBlank() -> "Streaming ready: $displayUrl"
+                            else -> "Streaming active"
+                        }
                     )
                 }
-                updateNotification("Open $displayUrl in Tesla browser")
+                updateNotification(
+                    if (config.connectionMode.usesLocalDisplay) {
+                        "Android Auto player running on device"
+                    } else {
+                        "Open $displayUrl in Tesla browser"
+                    }
+                )
 
                 val (initialFraming, initialFramingMode) = currentFramingFor(config)
                 when (config.sourceMode) {
@@ -482,6 +498,7 @@ class StreamingForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        RemoteDroidRuntime.detachServiceBridge()
         stopPipeline()
         scope.cancel()
         super.onDestroy()

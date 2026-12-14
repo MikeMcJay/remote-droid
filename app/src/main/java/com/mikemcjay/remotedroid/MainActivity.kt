@@ -2,6 +2,7 @@ package com.mikemcjay.remotedroid
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color as AndroidColor
 import android.net.VpnService
@@ -46,6 +47,7 @@ import com.mikemcjay.remotedroid.data.ConnectionMode
 import com.mikemcjay.remotedroid.data.PipelineStatus
 import com.mikemcjay.remotedroid.service.RemoteDroidRuntime
 import com.mikemcjay.remotedroid.service.StreamingForegroundService
+import com.mikemcjay.remotedroid.ui.AndroidAutoPlayerActivity
 import com.mikemcjay.remotedroid.ui.DashboardScreen
 import com.mikemcjay.remotedroid.ui.SettingsScreen
 import com.mikemcjay.remotedroid.ui.SetupGuideScreen
@@ -82,10 +84,16 @@ fun RemoteDroidApp() {
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             StreamingForegroundService.start(context)
+            if (config.connectionMode.usesLocalDisplay) {
+                context.startActivity(Intent(context, AndroidAutoPlayerActivity::class.java))
+            }
         } else {
             // Fall back to direct hotspot server without VPN if user declines VPN prompt
             RemoteDroidRuntime.updateConfig { it.copy(enableLocalVpn = false) }
             StreamingForegroundService.start(context)
+            if (config.connectionMode.usesLocalDisplay) {
+                context.startActivity(Intent(context, AndroidAutoPlayerActivity::class.java))
+            }
         }
     }
 
@@ -100,6 +108,9 @@ fun RemoteDroidApp() {
             }
         } else {
             StreamingForegroundService.start(context)
+            if (config.connectionMode.usesLocalDisplay) {
+                context.startActivity(Intent(context, AndroidAutoPlayerActivity::class.java))
+            }
         }
     }
 

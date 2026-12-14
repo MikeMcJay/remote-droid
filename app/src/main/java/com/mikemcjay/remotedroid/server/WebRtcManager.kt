@@ -133,27 +133,35 @@ class WebRtcManager(
     }
 
     private inner class ViewerPeer(val viewerId: String) {
-        var peerConnection: PeerConnection? = null
-        var dataChannel: DataChannel? = null
+        @Volatile var peerConnection: PeerConnection? = null
+        @Volatile var dataChannel: DataChannel? = null
         var remoteDescriptionSet = false
         val pendingRemoteIce = ArrayList<IceCandidate>()
         @Volatile var isP2pConnected = false
         @Volatile var transportLabel = "Connecting P2P..."
+        private val closed = AtomicBoolean(false)
+
+        fun isClosed(): Boolean = closed.get()
 
         fun close() {
-            runCatching { dataChannel?.unregisterObserver() }
-            runCatching { dataChannel?.close() }
-            runCatching { dataChannel?.dispose() }
+            if (!closed.compareAndSet(false, true)) return
+            val dc = dataChannel
             dataChannel = null
-            runCatching { peerConnection?.close() }
-            runCatching { peerConnection?.dispose() }
+            runCatching { dc?.unregisterObserver() }
+            runCatching { dc?.close() }
+            runCatching { dc?.dispose() }
+
+            val pc = peerConnection
             peerConnection = null
+            runCatching { pc?.close() }
+            runCatching { pc?.dispose() }
         }
     }
 
     private val peers = ConcurrentHashMap<String, ViewerPeer>()
     private val fallbackViewers = ConcurrentHashMap.newKeySet<String>()
     private val cleanupExecutor = Executors.newSingleThreadExecutor()
+    private val lifecycleLock = Any()
 
     @Volatile private var factory: PeerConnectionFactory? = null
     @Volatile private var videoSource: VideoSource? = null
@@ -166,22 +174,24 @@ class WebRtcManager(
     @Volatile private var fallbackI420: JavaI420Buffer? = null
 
     fun start(config: StreamConfig) {
-        stop()
-        activeConfig = config
-        ensureInitialized(context)
+        synchronized(lifecycleLock) {
+            stopLocked()
+            activeConfig = config
+            ensureInitialized(context)
 
-        val peerFactory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(PassthroughH264EncoderFactory())
-            .createPeerConnectionFactory()
+            val peerFactory = PeerConnectionFactory.builder()
+                .setVideoEncoderFactory(PassthroughH264EncoderFactory())
+                .createPeerConnectionFactory()
 
-        val source = peerFactory.createVideoSource(false)
-        val track = peerFactory.createVideoTrack("ARDAMSv0", source)
-        track.setEnabled(true)
+            val source = peerFactory.createVideoSource(false)
+            val track = peerFactory.createVideoTrack("ARDAMSv0", source)
+            track.setEnabled(true)
 
-        factory = peerFactory
-        videoSource = source
-        videoTrack = track
-        running = true
+            factory = peerFactory
+            videoSource = source
+            videoTrack = track
+            running = true
+        }
 
         streamHub.setWebRtcListeners(
             onEncodedFrame = { annexB, timestampUs, isImportant, isCodecConfig ->
@@ -196,6 +206,12 @@ class WebRtcManager(
     }
 
     fun stop() {
+        synchronized(lifecycleLock) {
+            stopLocked()
+        }
+    }
+
+    private fun stopLocked() {
         running = false
         streamHub.setWebRtcListeners(null, null)
         peers.values.forEach { it.close() }
@@ -214,6 +230,16 @@ class WebRtcManager(
         fallbackI420 = null
     }
 
+    private fun closePeerAsync(peer: ViewerPeer) {
+        if (peer.isClosed()) return
+        cleanupExecutor.execute {
+            synchronized(lifecycleLock) {
+                if (!running) return@execute
+                peer.close()
+            }
+        }
+    }
+
     fun handleSignalingMessage(text: String) {
         if (!running) return
         val json = runCatching { JSONObject(text) }.getOrNull() ?: return
@@ -230,7 +256,7 @@ class WebRtcManager(
             "viewer-left" -> {
                 if (viewerId.isNotBlank()) {
                     fallbackViewers.remove(viewerId)
-                    peers.remove(viewerId)?.let { removed -> cleanupExecutor.execute { removed.close() } }
+                    peers.remove(viewerId)?.let(::closePeerAsync)
                     refreshAggregateTransportStatus()
                 }
             }
@@ -239,7 +265,7 @@ class WebRtcManager(
                     if (json.optString("mode") == "wss") {
                         fallbackViewers.add(viewerId)
                         // Tear down dead/timed-out WebRTC peer so video stops pushing into libwebrtc.
-                        peers.remove(viewerId)?.let { removed -> cleanupExecutor.execute { removed.close() } }
+                        peers.remove(viewerId)?.let(::closePeerAsync)
                         refreshAggregateTransportStatus()
                     } else if (json.optString("mode") == "webrtc") {
                         fallbackViewers.remove(viewerId)
@@ -266,173 +292,186 @@ class WebRtcManager(
     }
 
     private fun startPeerForViewer(viewerId: String) {
-        val peerFactory = factory ?: return
-        val track = videoTrack ?: return
+        synchronized(lifecycleLock) {
+            if (!running) return
+            val peerFactory = factory ?: return
+            val track = videoTrack ?: return
+            peers.remove(viewerId)?.close()
+            val peer = ViewerPeer(viewerId)
+            peers[viewerId] = peer
 
-        peers.remove(viewerId)?.close()
-        val peer = ViewerPeer(viewerId)
-        peers[viewerId] = peer
-
-        val iceServers = listOf(
-            PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-            PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
-        )
-        val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
-            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
-            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-        }
-
-        val pc = peerFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
-            override fun onSignalingChange(state: PeerConnection.SignalingState?) {
-                Log.d(TAG, "Peer $viewerId signalingState=$state")
+            val iceServers = listOf(
+                PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
+                PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer()
+            )
+            val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+                bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+                rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             }
 
-            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
-                Log.i(TAG, "Peer $viewerId iceConnectionState=$state")
-                when (state) {
-                    PeerConnection.IceConnectionState.CONNECTED,
-                    PeerConnection.IceConnectionState.COMPLETED -> {
-                        peer.isP2pConnected = true
-                        querySelectedCandidatePair(peer)
-                    }
-                    PeerConnection.IceConnectionState.DISCONNECTED -> {
-                        peer.isP2pConnected = false
-                        peer.transportLabel = "Cloud Relay (WSS Fallback)"
-                        refreshAggregateTransportStatus()
-                    }
-                    PeerConnection.IceConnectionState.FAILED,
-                    PeerConnection.IceConnectionState.CLOSED -> {
-                        peer.isP2pConnected = false
-                        peer.transportLabel = "Cloud Relay (WSS Fallback)"
-                        fallbackViewers.add(viewerId)
-                        if (peers.remove(viewerId, peer)) {
-                            cleanupExecutor.execute { peer.close() }
+            val pc = peerFactory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
+                override fun onSignalingChange(state: PeerConnection.SignalingState?) {
+                    Log.d(TAG, "Peer $viewerId signalingState=$state")
+                }
+
+                override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                    Log.i(TAG, "Peer $viewerId iceConnectionState=$state")
+                    when (state) {
+                        PeerConnection.IceConnectionState.CONNECTED,
+                        PeerConnection.IceConnectionState.COMPLETED -> {
+                            peer.isP2pConnected = true
+                            querySelectedCandidatePair(peer)
                         }
-                        refreshAggregateTransportStatus()
+                        PeerConnection.IceConnectionState.DISCONNECTED -> {
+                            peer.isP2pConnected = false
+                            peer.transportLabel = "Cloud Relay (WSS Fallback)"
+                            refreshAggregateTransportStatus()
+                        }
+                        PeerConnection.IceConnectionState.FAILED -> {
+                            peer.isP2pConnected = false
+                            peer.transportLabel = "Cloud Relay (WSS Fallback)"
+                            fallbackViewers.add(viewerId)
+                            if (peers.remove(viewerId, peer)) {
+                                closePeerAsync(peer)
+                            }
+                            refreshAggregateTransportStatus()
+                        }
+                        PeerConnection.IceConnectionState.CLOSED -> {
+                            peer.isP2pConnected = false
+                            peer.transportLabel = "Cloud Relay (WSS Fallback)"
+                            if (peers.remove(viewerId, peer)) {
+                                fallbackViewers.add(viewerId)
+                                closePeerAsync(peer)
+                            }
+                            refreshAggregateTransportStatus()
+                        }
+                        else -> Unit
                     }
-                    else -> Unit
                 }
+
+                override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+                override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                    Log.d(TAG, "Peer $viewerId iceGatheringState=$state")
+                }
+
+                override fun onIceCandidate(candidate: IceCandidate?) {
+                    if (candidate == null) return
+                    Log.d(TAG, "Peer $viewerId local ICE: ${candidate.sdp}")
+                    val candObj = JSONObject()
+                        .put("sdpMid", candidate.sdpMid)
+                        .put("sdpMLineIndex", candidate.sdpMLineIndex)
+                        .put("candidate", candidate.sdp)
+                    val msg = JSONObject()
+                        .put("type", "rtc-ice")
+                        .put("viewerId", viewerId)
+                        .put("candidate", candObj)
+                    sendSignalingText(msg.toString())
+                }
+
+                override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+                override fun onAddStream(stream: MediaStream?) {}
+                override fun onRemoveStream(stream: MediaStream?) {}
+                override fun onDataChannel(dc: DataChannel?) {}
+                override fun onRenegotiationNeeded() {}
+            }) ?: return
+
+            peer.peerConnection = pc
+
+            val sender = pc.addTrack(track, listOf("ARDAMS"))
+            sender?.let {
+                val params = it.parameters
+                params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+                params.encodings.firstOrNull()?.apply {
+                    minBitrateBps = 1_000_000
+                    maxBitrateBps = 8_000_000
+                }
+                it.parameters = params
             }
 
-            override fun onIceConnectionReceivingChange(receiving: Boolean) {}
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
-                Log.d(TAG, "Peer $viewerId iceGatheringState=$state")
-            }
-
-            override fun onIceCandidate(candidate: IceCandidate?) {
-                if (candidate == null) return
-                Log.d(TAG, "Peer $viewerId local ICE: ${candidate.sdp}")
-                val candObj = JSONObject()
-                    .put("sdpMid", candidate.sdpMid)
-                    .put("sdpMLineIndex", candidate.sdpMLineIndex)
-                    .put("candidate", candidate.sdp)
-                val msg = JSONObject()
-                    .put("type", "rtc-ice")
-                    .put("viewerId", viewerId)
-                    .put("candidate", candObj)
-                sendSignalingText(msg.toString())
-            }
-
-            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
-            override fun onAddStream(stream: MediaStream?) {}
-            override fun onRemoveStream(stream: MediaStream?) {}
-            override fun onDataChannel(dc: DataChannel?) {}
-            override fun onRenegotiationNeeded() {}
-        }) ?: return
-
-        peer.peerConnection = pc
-
-        val sender = pc.addTrack(track, listOf("ARDAMS"))
-        sender?.let {
-            val params = it.parameters
-            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            params.encodings.firstOrNull()?.apply {
-                minBitrateBps = 1_000_000
-                maxBitrateBps = 8_000_000
-            }
-            it.parameters = params
-        }
-
-        val dcInit = DataChannel.Init().apply { ordered = true }
-        val dc = pc.createDataChannel(DATA_CHANNEL_LABEL, dcInit)
-        dc?.registerObserver(object : DataChannel.Observer {
-            override fun onBufferedAmountChange(previousAmount: Long) {}
-            override fun onStateChange() {
-                if (dc.state() == DataChannel.State.OPEN) {
-                    Log.i(TAG, "WebRTC DataChannel open for viewer=$viewerId")
-                    streamHub.getCachedReconnectPackets().forEach { pkt ->
-                        if (pkt.isNotEmpty() && pkt[0] != StreamHub.MSG_TYPE_VIDEO) {
-                            dc.send(DataChannel.Buffer(ByteBuffer.wrap(pkt), true))
+            val dcInit = DataChannel.Init().apply { ordered = true }
+            val dc = pc.createDataChannel(DATA_CHANNEL_LABEL, dcInit)
+            dc?.registerObserver(object : DataChannel.Observer {
+                override fun onBufferedAmountChange(previousAmount: Long) {}
+                override fun onStateChange() {
+                    if (dc.state() == DataChannel.State.OPEN) {
+                        Log.i(TAG, "WebRTC DataChannel open for viewer=$viewerId")
+                        streamHub.getCachedReconnectPackets().forEach { pkt ->
+                            if (pkt.isNotEmpty() && pkt[0] != StreamHub.MSG_TYPE_VIDEO) {
+                                dc.send(DataChannel.Buffer(ByteBuffer.wrap(pkt), true))
+                            }
                         }
                     }
                 }
-            }
 
-            override fun onMessage(buffer: DataChannel.Buffer) {
-                val bytes = ByteArray(buffer.data.remaining())
-                buffer.data.get(bytes)
-                if (!buffer.binary) {
-                    val text = bytes.toString(Charsets.UTF_8)
-                    StreamHub.parseViewportMessage(text)?.let(onViewportReported)
-                    return
-                }
-                if (bytes.isEmpty()) return
-                when (bytes[0]) {
-                    StreamHub.MSG_TYPE_TOUCH -> {
-                        StreamHub.parseTouchPacket(bytes, streamHub.activeFraming)?.let(onTouchEvent)
+                override fun onMessage(buffer: DataChannel.Buffer) {
+                    val bytes = ByteArray(buffer.data.remaining())
+                    buffer.data.get(bytes)
+                    if (!buffer.binary) {
+                        val text = bytes.toString(Charsets.UTF_8)
+                        StreamHub.parseViewportMessage(text)?.let(onViewportReported)
+                        return
                     }
-                    StreamHub.MSG_TYPE_PING -> {
-                        dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+                    if (bytes.isEmpty()) return
+                    when (bytes[0]) {
+                        StreamHub.MSG_TYPE_TOUCH -> {
+                            StreamHub.parseTouchPacket(bytes, streamHub.activeFraming)?.let(onTouchEvent)
+                        }
+                        StreamHub.MSG_TYPE_PING -> {
+                            dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+                        }
                     }
                 }
-            }
-        })
-        peer.dataChannel = dc
+            })
+            peer.dataChannel = dc
 
-        val offerConstraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
+            val offerConstraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
+            }
+            pc.createOffer(object : SdpObserver {
+                override fun onCreateSuccess(desc: SessionDescription?) {
+                    if (desc == null || peer.isClosed()) return
+                    pc.setLocalDescription(object : SdpObserver {
+                        override fun onCreateSuccess(p0: SessionDescription?) {}
+                        override fun onSetSuccess() {
+                            if (peer.isClosed()) return
+                            val msg = JSONObject()
+                                .put("type", "rtc-offer")
+                                .put("viewerId", viewerId)
+                                .put("sdp", desc.description)
+                            sendSignalingText(msg.toString())
+                            Log.i(TAG, "Sent WebRTC offer to viewer=$viewerId")
+                        }
+
+                        override fun onCreateFailure(err: String?) {}
+                        override fun onSetFailure(err: String?) {
+                            Log.w(TAG, "setLocalDescription failed: $err")
+                        }
+                    }, desc)
+                }
+
+                override fun onSetSuccess() {}
+                override fun onCreateFailure(err: String?) {
+                    Log.w(TAG, "createOffer failed: $err")
+                }
+
+                override fun onSetFailure(err: String?) {}
+            }, offerConstraints)
         }
-        pc.createOffer(object : SdpObserver {
-            override fun onCreateSuccess(desc: SessionDescription?) {
-                if (desc == null) return
-                pc.setLocalDescription(object : SdpObserver {
-                    override fun onCreateSuccess(p0: SessionDescription?) {}
-                    override fun onSetSuccess() {
-                        val msg = JSONObject()
-                            .put("type", "rtc-offer")
-                            .put("viewerId", viewerId)
-                            .put("sdp", desc.description)
-                        sendSignalingText(msg.toString())
-                        Log.i(TAG, "Sent WebRTC offer to viewer=$viewerId")
-                    }
-
-                    override fun onCreateFailure(err: String?) {}
-                    override fun onSetFailure(err: String?) {
-                        Log.w(TAG, "setLocalDescription failed: $err")
-                    }
-                }, desc)
-            }
-
-            override fun onSetSuccess() {}
-            override fun onCreateFailure(err: String?) {
-                Log.w(TAG, "createOffer failed: $err")
-            }
-
-            override fun onSetFailure(err: String?) {}
-        }, offerConstraints)
     }
 
     private fun handleRemoteAnswer(viewerId: String, sdp: String) {
         val peer = peers[viewerId] ?: return
+        if (peer.isClosed()) return
         val pc = peer.peerConnection ?: return
         if (sdp.isBlank()) return
 
         pc.setRemoteDescription(object : SdpObserver {
             override fun onCreateSuccess(p0: SessionDescription?) {}
             override fun onSetSuccess() {
+                if (peer.isClosed()) return
                 synchronized(peer.pendingRemoteIce) {
                     peer.remoteDescriptionSet = true
                     peer.pendingRemoteIce.forEach { pc.addIceCandidate(it) }
@@ -454,10 +493,12 @@ class WebRtcManager(
         candidate: String
     ) {
         val peer = peers[viewerId] ?: return
+        if (peer.isClosed()) return
         val pc = peer.peerConnection ?: return
         if (candidate.isBlank()) return
         val ice = IceCandidate(sdpMid, sdpMLineIndex, candidate)
         synchronized(peer.pendingRemoteIce) {
+            if (peer.isClosed()) return
             if (peer.remoteDescriptionSet) {
                 pc.addIceCandidate(ice)
             } else {
@@ -467,8 +508,10 @@ class WebRtcManager(
     }
 
     private fun querySelectedCandidatePair(peer: ViewerPeer) {
+        if (peer.isClosed()) return
         val pc = peer.peerConnection ?: return
         pc.getStats { report: RTCStatsReport ->
+            if (peer.isClosed()) return@getStats
             val stats = report.statsMap
             val selectedPair = stats.values.firstOrNull { st ->
                 st.type == "candidate-pair" &&
@@ -499,9 +542,14 @@ class WebRtcManager(
     private fun broadcastDataChannelPacket(packet: ByteArray) {
         if (!running || peers.isEmpty()) return
         peers.values.forEach { peer ->
+            if (peer.isClosed()) return@forEach
             val dc = peer.dataChannel
-            if (dc != null && dc.state() == DataChannel.State.OPEN) {
-                dc.send(DataChannel.Buffer(ByteBuffer.wrap(packet), true))
+            if (dc != null) {
+                runCatching {
+                    if (dc.state() == DataChannel.State.OPEN) {
+                        dc.send(DataChannel.Buffer(ByteBuffer.wrap(packet), true))
+                    }
+                }
             }
         }
     }
@@ -532,21 +580,24 @@ class WebRtcManager(
 
         // Skip pushing VideoFrames into native WebRTC until at least one peer exists.
         if (peers.isEmpty()) return
-        val source = videoSource ?: return
 
-        val width = activeConfig.resolution.width
-        val height = activeConfig.resolution.height
-        val captureNs = System.nanoTime()
+        synchronized(lifecycleLock) {
+            if (!running || peers.isEmpty()) return
+            val source = videoSource ?: return
+            val width = activeConfig.resolution.width
+            val height = activeConfig.resolution.height
+            val captureNs = System.nanoTime()
 
-        val stubBuffer = PassthroughFrameBuffer(
-            annexB = frameBytes,
-            isKey = isImportant,
-            bufWidth = width,
-            bufHeight = height
-        ) { w, h -> getOrCreateFallbackI420(w, h) }
-        val vf = VideoFrame(stubBuffer, 0, captureNs)
-        source.capturerObserver.onFrameCaptured(vf)
-        vf.release()
+            val stubBuffer = PassthroughFrameBuffer(
+                annexB = frameBytes,
+                isKey = isImportant,
+                bufWidth = width,
+                bufHeight = height
+            ) { w, h -> getOrCreateFallbackI420(w, h) }
+            val vf = VideoFrame(stubBuffer, 0, captureNs)
+            source.capturerObserver.onFrameCaptured(vf)
+            vf.release()
+        }
     }
 
     private fun ensureSpsPpsPrefix(annexB: ByteArray): ByteArray {

@@ -38,6 +38,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -169,9 +170,10 @@ fun DashboardScreen(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     listOf(
-                        ConnectionMode.HYBRID_WEBRTC,
+                        ConnectionMode.LOCAL_DISPLAY,
+                        ConnectionMode.LOCAL_HOTSPOT,
                         ConnectionMode.DOMAIN_RELAY,
-                        ConnectionMode.LOCAL_HOTSPOT
+                        ConnectionMode.HYBRID_WEBRTC
                     ).forEach { mode ->
                         FilterChip(
                             selected = config.connectionMode == mode,
@@ -201,6 +203,19 @@ fun DashboardScreen(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
+                }
+
+                if (isRunning && config.connectionMode.usesLocalDisplay) {
+                    FilledTonalButton(
+                        onClick = {
+                            context.startActivity(Intent(context, AndroidAutoPlayerActivity::class.java))
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.DirectionsCar, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Open Android Auto Player")
+                    }
                 }
             }
         }

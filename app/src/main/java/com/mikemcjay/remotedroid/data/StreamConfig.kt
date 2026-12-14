@@ -32,10 +32,14 @@ enum class StreamSourceMode(val label: String, val description: String) {
 }
 
 enum class ConnectionMode(val label: String) {
-    HYBRID_WEBRTC("Hybrid WebRTC"),
-    DOMAIN_RELAY("Cloud Relay"),
+    LOCAL_DISPLAY("On-Device Player"),
     LOCAL_HOTSPOT("Local Server"),
+    DOMAIN_RELAY("Cloud Relay"),
+    HYBRID_WEBRTC("Hybrid WebRTC"),
     BOTH("Both");
+
+    val usesLocalDisplay: Boolean
+        get() = this == LOCAL_DISPLAY
 
     val usesRelay: Boolean
         get() = this == HYBRID_WEBRTC || this == DOMAIN_RELAY || this == BOTH
@@ -75,7 +79,7 @@ data class StreamConfig(
     val fps: VideoFpsPreset = VideoFpsPreset.FPS_60,
     val dpi: Int = 160,
     val framingMode: VideoFramingMode = VideoFramingMode.ADAPTIVE,
-    val connectionMode: ConnectionMode = ConnectionMode.DOMAIN_RELAY,
+    val connectionMode: ConnectionMode = ConnectionMode.LOCAL_DISPLAY,
     val relayBaseUrl: String = "https://stream.remotedroid.app",
     val relayRoomId: String = "tesla1",
     val relaySecret: String = "change-me",
@@ -91,5 +95,6 @@ data class StreamConfig(
     val vpnVirtualAddress: String = "9.9.0.1",
     val sourceMode: StreamSourceMode = StreamSourceMode.ANDROID_AUTO,
     val leftHandDrive: Boolean = true,
-    val nightMode: Boolean = true
+    val nightMode: Boolean = true,
+    val enableMediaAudio: Boolean = false
 )

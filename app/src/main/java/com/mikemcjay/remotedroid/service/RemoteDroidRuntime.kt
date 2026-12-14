@@ -4,13 +4,16 @@ import android.content.Context
 import com.mikemcjay.remotedroid.data.ConnectionState
 import com.mikemcjay.remotedroid.data.SettingsRepository
 import com.mikemcjay.remotedroid.data.StreamConfig
+import com.mikemcjay.remotedroid.server.BrowserTouchEvent
+import com.mikemcjay.remotedroid.server.StreamHub
+import com.mikemcjay.remotedroid.server.ViewportReport
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
 /**
- * Process-wide reactive state holder bridging [StreamingForegroundService] and the Compose UI,
+ * Process-wide reactive state holder bridging [StreamingForegroundService] and the Compose UI / native player,
  * backed by [SettingsRepository] for persistent user configuration.
  */
 object RemoteDroidRuntime {
@@ -26,6 +29,42 @@ object RemoteDroidRuntime {
 
     @Volatile
     private var initialized = false
+
+    private val _activeStreamHub = MutableStateFlow<StreamHub?>(null)
+    val activeStreamHubFlow: StateFlow<StreamHub?> = _activeStreamHub.asStateFlow()
+
+    val activeStreamHub: StreamHub?
+        get() = _activeStreamHub.value
+
+    @Volatile
+    private var onLocalTouchCallback: ((BrowserTouchEvent) -> Unit)? = null
+
+    @Volatile
+    private var onLocalViewportCallback: ((ViewportReport) -> Unit)? = null
+
+    fun attachServiceBridge(
+        streamHub: StreamHub,
+        onTouch: (BrowserTouchEvent) -> Unit,
+        onViewport: (ViewportReport) -> Unit
+    ) {
+        onLocalTouchCallback = onTouch
+        onLocalViewportCallback = onViewport
+        _activeStreamHub.value = streamHub
+    }
+
+    fun detachServiceBridge() {
+        _activeStreamHub.value = null
+        onLocalTouchCallback = null
+        onLocalViewportCallback = null
+    }
+
+    fun dispatchLocalTouch(event: BrowserTouchEvent) {
+        onLocalTouchCallback?.invoke(event)
+    }
+
+    fun reportLocalViewport(report: ViewportReport) {
+        onLocalViewportCallback?.invoke(report)
+    }
 
     fun init(context: Context) {
         val app = context.applicationContext

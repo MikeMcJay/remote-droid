@@ -28,6 +28,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
@@ -71,6 +72,7 @@ class AapClient(
     private val sessionStreaming = AtomicBoolean(false)
     private val renegotiating = AtomicBoolean(false)
     private val micSessionCounter = AtomicInteger(1)
+    private val touchExecutor = Executors.newSingleThreadExecutor()
 
     @Volatile
     private var activeVideoSession = 0
@@ -635,31 +637,35 @@ class AapClient(
 
     private fun startAudioOutputTrack(channelId: Int, configIndex: Int) {
         stopAudioOutputTrack(channelId)
+        val isMedia = channelId == AapProtocol.CH_AUDIO_MEDIA
         val sampleRate = when (channelId) {
+            AapProtocol.CH_AUDIO_MEDIA -> if (configIndex == 1) 44100 else 48000
             AapProtocol.CH_AUDIO_GUIDANCE -> if (configIndex == 1) 16000 else 48000
             else -> 16000
         }
+        val channelMask = if (isMedia) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+        val contentType = if (isMedia) AudioAttributes.CONTENT_TYPE_MUSIC else AudioAttributes.CONTENT_TYPE_SPEECH
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
+            channelMask,
             AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(sampleRate / 5 * 2)
+        ).coerceAtLeast(sampleRate / 5 * (if (isMedia) 4 else 2))
 
         runCatching {
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         // Route via USAGE_MEDIA so Android Auto's TTS AudioMix never re-captures playback,
-                        // allowing Maps/Assistant prompts to play cleanly over Tesla Bluetooth A2DP.
+                        // allowing guidance/media prompts to play cleanly without capture loops.
                         .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setContentType(contentType)
                         .build()
                 )
                 .setAudioFormat(
                     AudioFormat.Builder()
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .setChannelMask(channelMask)
                         .build()
                 )
                 .setTransferMode(AudioTrack.MODE_STREAM)
@@ -924,43 +930,46 @@ class AapClient(
     }
 
     fun sendTouch(event: BrowserTouchEvent) {
-        val out = output ?: return
-        val tlsTransport = tls ?: return
         if (!inputChannelReady.get()) return
+        touchExecutor.execute {
+            val out = output ?: return@execute
+            val tlsTransport = tls ?: return@execute
+            if (!inputChannelReady.get()) return@execute
 
-        val touchBuilder = AapProtos.TouchEvent.newBuilder()
-            .setAction(event.action)
-            .setActionIndex(event.actionIndex)
+            val touchBuilder = AapProtos.TouchEvent.newBuilder()
+                .setAction(event.action)
+                .setActionIndex(event.actionIndex)
 
-        event.pointers.forEach { ptr ->
-            touchBuilder.addPointerData(
-                AapProtos.Pointer.newBuilder()
-                    .setPointerId(ptr.pointerId)
-                    .setX(ptr.xPx)
-                    .setY(ptr.yPx)
-                    .build()
-            )
-        }
+            event.pointers.forEach { ptr ->
+                touchBuilder.addPointerData(
+                    AapProtos.Pointer.newBuilder()
+                        .setPointerId(ptr.pointerId)
+                        .setX(ptr.xPx)
+                        .setY(ptr.yPx)
+                        .build()
+                )
+            }
 
-        val inputInd = AapProtos.InputEventIndication.newBuilder()
-            .setTimestamp(System.nanoTime() / 1000L)
-            .setDispChannel(AapProtocol.CH_VIDEO)
-            .setTouchEvent(touchBuilder.build())
-            .build()
-            .toByteArray()
+            val inputInd = AapProtos.InputEventIndication.newBuilder()
+                .setTimestamp(System.nanoTime() / 1000L)
+                .setDispChannel(AapProtocol.CH_VIDEO)
+                .setTouchEvent(touchBuilder.build())
+                .build()
+                .toByteArray()
 
-        try {
-            AapProtocol.writePacket(
-                output = out,
-                channelId = AapProtocol.CH_INPUT,
-                baseFlags = AapProtocol.FLAG_ENCRYPTED,
-                messageId = AapProtocol.MSG_INPUT_EVENT_INDICATION,
-                body = inputInd,
-                tls = tlsTransport
-            )
-            onTouchCountIncrement()
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to forward touch event: ${e.message}")
+            try {
+                AapProtocol.writePacket(
+                    output = out,
+                    channelId = AapProtocol.CH_INPUT,
+                    baseFlags = AapProtocol.FLAG_ENCRYPTED,
+                    messageId = AapProtocol.MSG_INPUT_EVENT_INDICATION,
+                    body = inputInd,
+                    tls = tlsTransport
+                )
+                onTouchCountIncrement()
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to forward touch event: ${e.message}")
+            }
         }
     }
 
@@ -1019,26 +1028,30 @@ class AapClient(
             )
             .build()
 
-        return AapProtos.ServiceDiscoveryResponse.newBuilder()
+        val builder = AapProtos.ServiceDiscoveryResponse.newBuilder()
             .addChannels(sensorChannel)
             .addChannels(videoChannel)
             .addChannels(inputChannel)
-            // Keep guidance/system/mic channels so Android Auto satisfies required audio services,
-            // while omitting CH_AUDIO_MEDIA so Spotify/music stay natively on Tesla Bluetooth A2DP.
+            // Keep guidance/system/mic channels so Android Auto satisfies required audio services.
             .addChannels(buildAudioSinkChannel(AapProtocol.CH_AUDIO_GUIDANCE, audioType = 1, sampleRates = listOf(48000, 16000), channels = 1))
             .addChannels(buildAudioSinkChannel(AapProtocol.CH_AUDIO_SYSTEM, audioType = 2, sampleRates = listOf(16000), channels = 1))
             .addChannels(buildMicSourceChannel())
-            .setHeadUnitName("RemoteDroid Tesla")
-            .setCarModel("Tesla")
+            .setHeadUnitName("RemoteDroid Display")
+            .setCarModel("AndroidDisplay")
             .setCarYear("2025")
             .setCarSerial("REMOTEDROID-01")
             .setLeftHandDriveVehicle(config.leftHandDrive)
             .setHeadunitManufacturer("RemoteDroid")
-            .setHeadunitModel("BrowserDisplay")
+            .setHeadunitModel("NativeDisplay")
             .setSwBuild("1.0")
             .setSwVersion("1.0.0")
             .setCanPlayNativeMediaDuringVr(true)
-            .build()
+        if (config.enableMediaAudio) {
+            builder.addChannels(
+                buildAudioSinkChannel(AapProtocol.CH_AUDIO_MEDIA, audioType = 3, sampleRates = listOf(48000, 44100), channels = 2)
+            )
+        }
+        return builder.build()
     }
 
     private fun buildAudioSinkChannel(

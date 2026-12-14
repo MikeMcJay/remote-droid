@@ -26,6 +26,7 @@ object SettingsRepository {
     private const val KEY_SOURCE_MODE = "source_mode"
     private const val KEY_LHD = "left_hand_drive"
     private const val KEY_NIGHT_MODE = "night_mode"
+    private const val KEY_ENABLE_MEDIA_AUDIO = "enable_media_audio"
 
     fun load(context: Context): StreamConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -58,7 +59,8 @@ object SettingsRepository {
             vpnVirtualAddress = prefs.getString(KEY_VPN_IP, defaults.vpnVirtualAddress) ?: defaults.vpnVirtualAddress,
             sourceMode = sourceMode,
             leftHandDrive = prefs.getBoolean(KEY_LHD, defaults.leftHandDrive),
-            nightMode = prefs.getBoolean(KEY_NIGHT_MODE, defaults.nightMode)
+            nightMode = prefs.getBoolean(KEY_NIGHT_MODE, defaults.nightMode),
+            enableMediaAudio = prefs.getBoolean(KEY_ENABLE_MEDIA_AUDIO, defaults.enableMediaAudio)
         )
     }
 
@@ -85,6 +87,7 @@ object SettingsRepository {
             .putString(KEY_SOURCE_MODE, config.sourceMode.name)
             .putBoolean(KEY_LHD, config.leftHandDrive)
             .putBoolean(KEY_NIGHT_MODE, config.nightMode)
+            .putBoolean(KEY_ENABLE_MEDIA_AUDIO, config.enableMediaAudio)
             .apply()
     }
 
