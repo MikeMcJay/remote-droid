@@ -8,7 +8,7 @@ const { WebSocketServer, WebSocket } = require("ws");
 
 const PORT = Number(process.env.PORT || 8080);
 const RELAY_SECRET = process.env.RELAY_SECRET || "change-me";
-const MAX_VIEWER_BUFFERED_BYTES = 64 * 1024;
+const MAX_VIEWER_BUFFERED_BYTES = 384 * 1024;
 
 // Prefer local ./public inside Docker, or ../app/src/main/assets/web when run from repo
 const WEB_ROOT = fs.existsSync(path.join(__dirname, "public", "index.html"))
@@ -234,7 +234,14 @@ function handlePublisher(ws, roomId) {
     for (const viewer of room.viewers.values()) {
       if (viewer.ws.readyState !== WebSocket.OPEN) continue;
       if (msgType === 0x02 && !viewer.relayVideoEnabled) continue;
-      if (!isImportant && viewer.ws.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) continue;
+      if (msgType === 0x02) {
+        if (isImportant) {
+          viewer.dropUntilKeyframe = false;
+        } else if (viewer.dropUntilKeyframe || viewer.ws.bufferedAmount > MAX_VIEWER_BUFFERED_BYTES) {
+          viewer.dropUntilKeyframe = true;
+          continue;
+        }
+      }
       viewer.ws.send(buf, { binary: true });
     }
   });
@@ -250,7 +257,7 @@ function handlePublisher(ws, roomId) {
 function handleViewer(ws, roomId) {
   const room = getOrCreateRoom(roomId);
   const viewerId = crypto.randomUUID();
-  const entry = { ws, viewerId, relayVideoEnabled: true };
+  const entry = { ws, viewerId, relayVideoEnabled: true, dropUntilKeyframe: false };
   room.viewers.set(viewerId, entry);
   console.log(`[room=${roomId}] Viewer ${viewerId} connected (viewers=${room.viewers.size})`);
 

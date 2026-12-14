@@ -214,9 +214,9 @@ class StreamHubTest {
         val hub = StreamHub()
         val ch = hub.subscribe("slow-viewer")
 
-        // Fill subscriber capacity with delta frames
+        // Fill subscriber capacity (24) with delta frames
         val delta = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte())
-        repeat(12) { idx ->
+        repeat(30) { idx ->
             hub.broadcastVideoFrame(delta, 1000L + idx)
         }
 

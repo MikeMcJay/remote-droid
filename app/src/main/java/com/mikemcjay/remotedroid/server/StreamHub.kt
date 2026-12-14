@@ -61,7 +61,7 @@ class StreamHub {
         private const val MIN_ACTIVE_WIDTH_PX = 320
         private const val MIN_ACTIVE_HEIGHT_PX = 240
         private const val NEGLIGIBLE_MARGIN_PX = 8
-        private const val SUBSCRIBER_QUEUE_CAPACITY = 8
+        private const val SUBSCRIBER_QUEUE_CAPACITY = 24
 
         private val VIEWPORT_WIDTH_REGEX = Regex("\"width\"\\s*:\\s*(\\d+)")
         private val VIEWPORT_HEIGHT_REGEX = Regex("\"height\"\\s*:\\s*(\\d+)")
@@ -216,7 +216,12 @@ class StreamHub {
         }
     }
 
-    private val subscribers = ConcurrentHashMap<String, Channel<ByteArray>>()
+    private class SubscriberEntry(
+        val channel: Channel<ByteArray> = Channel(capacity = SUBSCRIBER_QUEUE_CAPACITY),
+        @Volatile var dropUntilKeyframe: Boolean = false
+    )
+
+    private val subscribers = ConcurrentHashMap<String, SubscriberEntry>()
     private val _clientCount = MutableStateFlow(0)
     val clientCount: StateFlow<Int> = _clientCount.asStateFlow()
 
@@ -263,17 +268,17 @@ class StreamHub {
     }
 
     fun subscribe(clientId: String): Channel<ByteArray> {
-        val channel = Channel<ByteArray>(capacity = SUBSCRIBER_QUEUE_CAPACITY)
-        subscribers[clientId] = channel
+        val entry = SubscriberEntry()
+        subscribers[clientId] = entry
         _clientCount.value = subscribers.size
-        cachedConfigPacket?.let { channel.trySend(it) }
-        cachedStatusPacket?.let { channel.trySend(it) }
-        cachedCodecConfigFrame?.let { channel.trySend(it) }
-        return channel
+        cachedConfigPacket?.let { entry.channel.trySend(it) }
+        cachedStatusPacket?.let { entry.channel.trySend(it) }
+        cachedCodecConfigFrame?.let { entry.channel.trySend(it) }
+        return entry.channel
     }
 
     fun unsubscribe(clientId: String) {
-        subscribers.remove(clientId)?.close()
+        subscribers.remove(clientId)?.channel?.close()
         _clientCount.value = subscribers.size
     }
 
@@ -338,25 +343,34 @@ class StreamHub {
         encodedFrameListener?.invoke(annexB, timestampUs, isImportant, hasCodecConfig)
 
         if (subscribers.isNotEmpty()) {
-            subscribers.values.forEach { ch ->
-                sendWithRealTimeBackpressure(ch, packet, isImportant)
+            subscribers.values.forEach { entry ->
+                sendWithRealTimeBackpressure(entry, packet, isImportant, hasCodecConfig)
             }
             _framesSent.value = frameCounter.incrementAndGet()
         }
     }
 
     private fun sendWithRealTimeBackpressure(
-        ch: Channel<ByteArray>,
+        entry: SubscriberEntry,
         packet: ByteArray,
-        isImportant: Boolean
+        isImportant: Boolean,
+        isCodecConfig: Boolean
     ) {
-        if (ch.trySend(packet).isSuccess) return
-        if (!isImportant) return
-        // Flush stale buffered delta frames so keyframes are never dropped on slow uplinks.
-        repeat(SUBSCRIBER_QUEUE_CAPACITY) {
-            if (ch.tryReceive().isFailure) return@repeat
+        if (isImportant || isCodecConfig) {
+            entry.dropUntilKeyframe = false
+            if (entry.channel.trySend(packet).isSuccess) return
+            // Flush stale buffered delta frames so keyframes/configs are never dropped.
+            repeat(SUBSCRIBER_QUEUE_CAPACITY) {
+                if (entry.channel.tryReceive().isFailure) return@repeat
+            }
+            entry.channel.trySend(packet)
+            return
         }
-        ch.trySend(packet)
+
+        if (entry.dropUntilKeyframe) return
+        if (entry.channel.trySend(packet).isFailure) {
+            entry.dropUntilKeyframe = true
+        }
     }
 
     fun clearVideoCache() {
@@ -366,7 +380,7 @@ class StreamHub {
     }
 
     private fun broadcastControl(packet: ByteArray) {
-        subscribers.values.forEach { it.trySend(packet) }
+        subscribers.values.forEach { it.channel.trySend(packet) }
         controlPacketListener?.invoke(packet)
     }
 }

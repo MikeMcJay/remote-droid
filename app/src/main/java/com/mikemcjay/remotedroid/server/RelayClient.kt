@@ -34,8 +34,8 @@ class RelayClient(
     companion object {
         private const val TAG = "RelayClient"
         private const val SUBSCRIBER_ID = "relay-uplink"
-        private const val DELTA_DROP_QUEUE_BYTES = 48L * 1024L
-        private const val HARD_DROP_QUEUE_BYTES = 192L * 1024L
+        private const val DELTA_DROP_QUEUE_BYTES = 256L * 1024L
+        private const val HARD_DROP_QUEUE_BYTES = 1024L * 1024L
         private val RELAY_STATE_TYPE_REGEX = Regex(""""type"\s*:\s*"relay-state"""")
         private val ACTIVE_WSS_VIEWERS_REGEX = Regex(""""activeWssViewers"\s*:\s*(\d+)""")
 
@@ -137,21 +137,29 @@ class RelayClient(
                 val outbound = streamHub.subscribe(SUBSCRIBER_ID)
                 senderJob?.cancel()
                 senderJob = scope.launch(Dispatchers.IO) {
+                    var dropUntilKeyframe = false
                     try {
                         for (packet in outbound) {
                             if (hybridWebRtcEnabled && activeWssViewers <= 0 &&
                                 packet.isNotEmpty() && packet[0] == StreamHub.MSG_TYPE_VIDEO
                             ) {
+                                dropUntilKeyframe = true
                                 continue
                             }
                             val queued = webSocket.queueSize()
                             if (packet.isNotEmpty() && packet[0] == StreamHub.MSG_TYPE_VIDEO && packet.size > 9) {
                                 val isConfig = StreamHub.containsCodecConfigNalu(packet, offset = 9)
                                 val isImportant = StreamHub.containsIdrOrConfigNalu(packet, offset = 9)
-                                if (!isImportant && queued > DELTA_DROP_QUEUE_BYTES) {
-                                    continue
-                                }
-                                if (!isConfig && queued > HARD_DROP_QUEUE_BYTES) {
+                                if (isConfig) {
+                                    dropUntilKeyframe = false
+                                } else if (isImportant) {
+                                    if (queued > HARD_DROP_QUEUE_BYTES) {
+                                        dropUntilKeyframe = true
+                                        continue
+                                    }
+                                    dropUntilKeyframe = false
+                                } else if (dropUntilKeyframe || queued > DELTA_DROP_QUEUE_BYTES) {
+                                    dropUntilKeyframe = true
                                     continue
                                 }
                             }
