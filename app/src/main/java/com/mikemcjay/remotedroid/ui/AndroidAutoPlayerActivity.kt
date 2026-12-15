@@ -99,7 +99,8 @@ class AndroidAutoPlayerActivity : ComponentActivity() {
         hideSystemBars()
 
         setContent {
-            RemoteDroidTheme {
+            val config by RemoteDroidRuntime.config.collectAsState()
+            RemoteDroidTheme(darkTheme = config.appDarkMode) {
                 AndroidAutoPlayerScreen(
                     onBackToDashboard = { finish() },
                     onStopStreaming = {

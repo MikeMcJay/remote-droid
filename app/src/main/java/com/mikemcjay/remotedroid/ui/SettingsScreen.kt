@@ -30,7 +30,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
-import com.mikemcjay.remotedroid.BuildConfig
+import com.mikemcjay.remotedroid.data.AppVersionInfo
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.VideoFpsPreset
 import com.mikemcjay.remotedroid.data.VideoFramingMode
@@ -77,6 +77,27 @@ fun SettingsScreen(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary
             )
+        }
+
+        // Appearance
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Appearance",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                ToggleSettingRow(
+                    title = "Dark Mode",
+                    subtitle = "Use dark theme across RemoteDroid screens (separate from Android Auto Night Mode)",
+                    checked = config.appDarkMode,
+                    enabled = true,
+                    onCheckedChange = { checked -> onUpdateConfig { it.copy(appDarkMode = checked) } }
+                )
+            }
         }
 
         // Video Settings
@@ -431,8 +452,9 @@ fun SettingsScreen(
             }
         }
 
+        val appVersion = AppVersionInfo.read(context)
         Text(
-            text = "RemoteDroid v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+            text = "RemoteDroid v${appVersion.versionName} (build ${appVersion.versionCode})",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.align(Alignment.CenterHorizontally)

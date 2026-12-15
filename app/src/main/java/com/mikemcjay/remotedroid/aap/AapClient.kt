@@ -11,8 +11,8 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.util.Log
 import androidx.core.content.ContextCompat
-import com.mikemcjay.remotedroid.BuildConfig
 import com.mikemcjay.remotedroid.aap.proto.AapProtos
+import com.mikemcjay.remotedroid.data.AppVersionInfo
 import com.mikemcjay.remotedroid.data.AapStatus
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.VideoFramingMode
@@ -1163,6 +1163,7 @@ class AapClient(
             )
             .build()
 
+        val appVersion = AppVersionInfo.read(context)
         val builder = AapProtos.ServiceDiscoveryResponse.newBuilder()
             .addChannels(sensorChannel)
             .addChannels(videoChannel)
@@ -1178,8 +1179,8 @@ class AapClient(
             .setLeftHandDriveVehicle(config.leftHandDrive)
             .setHeadunitManufacturer("RemoteDroid")
             .setHeadunitModel("NativeDisplay")
-            .setSwBuild(BuildConfig.VERSION_CODE.toString())
-            .setSwVersion(BuildConfig.VERSION_NAME)
+            .setSwBuild(appVersion.versionCode.toString())
+            .setSwVersion(appVersion.versionName)
             .setCanPlayNativeMediaDuringVr(true)
         if (config.enableMediaAudio) {
             builder.addChannels(

@@ -21,10 +21,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -32,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -51,7 +56,7 @@ import com.mikemcjay.remotedroid.ui.AndroidAutoPlayerActivity
 import com.mikemcjay.remotedroid.ui.DashboardScreen
 import com.mikemcjay.remotedroid.ui.SettingsScreen
 import com.mikemcjay.remotedroid.ui.SetupGuideScreen
-import com.mikemcjay.remotedroid.ui.theme.AppBackground
+import com.mikemcjay.remotedroid.ui.theme.DarkNavBarBackground
 import com.mikemcjay.remotedroid.ui.theme.NavBarBackground
 import com.mikemcjay.remotedroid.ui.theme.RemoteDroidTheme
 
@@ -59,12 +64,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         RemoteDroidRuntime.init(this)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
-        )
         setContent {
-            RemoteDroidTheme {
+            val config by RemoteDroidRuntime.config.collectAsState()
+            LaunchedEffect(config.appDarkMode) {
+                val barStyle = if (config.appDarkMode) {
+                    SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
+            }
+            RemoteDroidTheme(darkTheme = config.appDarkMode) {
                 RemoteDroidApp()
             }
         }
@@ -145,11 +155,11 @@ fun RemoteDroidApp() {
         state.serviceStatus == PipelineStatus.STARTING
 
     Scaffold(
-        containerColor = AppBackground,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = AppBackground
+                    containerColor = MaterialTheme.colorScheme.background
                 ),
                 title = {
                     Row(
@@ -163,11 +173,25 @@ fun RemoteDroidApp() {
                         )
                         Text("Remote Droid")
                     }
+                },
+                actions = {
+                    IconButton(
+                        onClick = {
+                            RemoteDroidRuntime.updateConfig { it.copy(appDarkMode = !it.appDarkMode) }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = if (config.appDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                            contentDescription = if (config.appDarkMode) "Switch to Light Mode" else "Switch to Dark Mode"
+                        )
+                    }
                 }
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = NavBarBackground) {
+            NavigationBar(
+                containerColor = if (config.appDarkMode) DarkNavBarBackground else NavBarBackground
+            ) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },

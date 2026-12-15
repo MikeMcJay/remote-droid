@@ -97,5 +97,6 @@ data class StreamConfig(
     val leftHandDrive: Boolean = true,
     val nightMode: Boolean = true,
     val isParked: Boolean = true,
+    val appDarkMode: Boolean = false,
     val enableMediaAudio: Boolean = false
 )

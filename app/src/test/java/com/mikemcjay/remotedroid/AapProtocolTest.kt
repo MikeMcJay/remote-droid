@@ -111,5 +111,6 @@ class AapProtocolTest {
         val defaults = StreamConfig()
         assertEquals("", defaults.relayBaseUrl)
         assertTrue(defaults.isParked)
+        assertFalse(defaults.appDarkMode)
     }
 }
