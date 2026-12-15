@@ -138,7 +138,8 @@ fun RemoteDroidApp() {
             ) {
                 add(Manifest.permission.POST_NOTIFICATIONS)
             }
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            if (!config.connectionMode.isReceiver &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
                 PackageManager.PERMISSION_GRANTED
             ) {
                 add(Manifest.permission.RECORD_AUDIO)

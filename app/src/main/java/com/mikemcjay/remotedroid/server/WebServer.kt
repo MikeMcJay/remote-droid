@@ -17,20 +17,30 @@ import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import io.ktor.server.routing.routing
+import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.WebSockets
 import io.ktor.server.websocket.pingPeriod
 import io.ktor.server.websocket.timeout
 import io.ktor.server.websocket.webSocket
+import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
+import io.ktor.websocket.close
 import io.ktor.websocket.readBytes
 import io.ktor.websocket.readText
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 
 class WebServer(
@@ -39,7 +49,8 @@ class WebServer(
     private val certManager: TlsCertificateManager,
     private val onTouchEvent: (BrowserTouchEvent) -> Unit,
     private val onViewportReported: (ViewportReport) -> Unit = {},
-    private val onSignalingMessage: (String) -> Unit = {}
+    private val onSignalingMessage: (String) -> Unit = {},
+    private val onParkedChanged: (Boolean) -> Unit = {}
 ) {
     companion object {
         private const val TAG = "RemoteDroidWebServer"
@@ -48,7 +59,9 @@ class WebServer(
 
     private data class LocalViewer(
         val id: String,
+        val session: DefaultWebSocketServerSession,
         val textOutbound: Channel<String> = Channel(capacity = 32),
+        val closedSignal: CompletableDeferred<Unit> = CompletableDeferred(),
         @Volatile var relayVideoEnabled: Boolean = true
     )
 
@@ -136,9 +149,10 @@ class WebServer(
 
                     webSocket("/ws") {
                         val clientId = UUID.randomUUID().toString()
-                        val viewer = LocalViewer(id = clientId)
+                        val viewer = LocalViewer(id = clientId, session = this)
                         viewers[clientId] = viewer
                         val outbound = streamHub.subscribe(clientId)
+                        var audioSenderJob: Job? = null
                         Log.i(TAG, "Browser client connected: $clientId")
 
                         viewer.textOutbound.trySend("""{"type":"welcome","viewerId":"$clientId"}""")
@@ -195,7 +209,27 @@ class WebServer(
                                         val json = runCatching { JSONObject(text) }.getOrNull()
                                         if (json != null) {
                                             val type = json.optString("type")
-                                            if (type == "transport-state") {
+                                            if (type == "receiver-hello") {
+                                                val wantsAudio = json.optBoolean("audio", false)
+                                                viewer.relayVideoEnabled = true
+                                                audioSenderJob?.cancel()
+                                                streamHub.unsubscribeAudio(clientId)
+                                                if (wantsAudio) {
+                                                    val audioOutbound = streamHub.subscribeAudio(clientId)
+                                                    audioSenderJob = launch(Dispatchers.IO) {
+                                                        try {
+                                                            for (pkt in audioOutbound) {
+                                                                send(Frame.Binary(true, pkt))
+                                                            }
+                                                        } catch (_: CancellationException) {
+                                                        } catch (e: Exception) {
+                                                            Log.w(TAG, "Audio sender error for $clientId: ${e.message}")
+                                                        }
+                                                    }
+                                                }
+                                            } else if (type == "parked-state" && json.has("isParked")) {
+                                                onParkedChanged(json.optBoolean("isParked", true))
+                                            } else if (type == "transport-state") {
                                                 val wasEnabled = viewer.relayVideoEnabled
                                                 val enableWss = json.optString("mode") != "webrtc"
                                                 viewer.relayVideoEnabled = enableWss
@@ -218,12 +252,15 @@ class WebServer(
                         } catch (e: Exception) {
                             Log.d(TAG, "Client $clientId disconnected: ${e.message}")
                         } finally {
+                            audioSenderJob?.cancel()
+                            streamHub.unsubscribeAudio(clientId)
                             senderJob.cancel()
                             textSenderJob.cancel()
                             viewer.textOutbound.close()
                             viewers.remove(clientId)
                             streamHub.unsubscribe(clientId)
                             onSignalingMessage("""{"type":"viewer-left","viewerId":"$clientId"}""")
+                            viewer.closedSignal.complete(Unit)
                             Log.i(TAG, "Browser client removed: $clientId")
                         }
                     }
@@ -249,15 +286,45 @@ class WebServer(
         }
     }
 
+    @Synchronized
     fun stop() {
+        val currentEngine = engine ?: return
+        engine = null
         try {
-            viewers.values.forEach { it.textOutbound.close() }
+            val activeViewers = viewers.values.toList()
+            activeViewers.forEach { it.textOutbound.close() }
+            if (activeViewers.isNotEmpty()) {
+                // Drain active WebSocket sessions while Netty's EventLoopGroup is still alive so
+                // internal ws-pinger/ws-ponger coroutines never resume onto a terminated executor.
+                runBlocking(Dispatchers.IO) {
+                    activeViewers.forEach { viewer ->
+                        launch {
+                            runCatching {
+                                viewer.session.close(
+                                    CloseReason(CloseReason.Codes.GOING_AWAY, "Server stopping")
+                                )
+                            }
+                        }
+                    }
+                    val drained = withTimeoutOrNull(500L) {
+                        activeViewers.map { it.closedSignal }.awaitAll()
+                        true
+                    } ?: false
+                    if (!drained) {
+                        activeViewers.forEach { viewer ->
+                            runCatching { viewer.session.cancel("Server stopping") }
+                        }
+                        withTimeoutOrNull(300L) {
+                            activeViewers.map { it.closedSignal }.awaitAll()
+                        }
+                    }
+                    delay(150L)
+                }
+            }
             viewers.clear()
-            engine?.stop(gracePeriodMillis = 250, timeoutMillis = 1000)
+            currentEngine.stop(gracePeriodMillis = 1000L, timeoutMillis = 3000L)
         } catch (e: Exception) {
             Log.w(TAG, "Error stopping Ktor engine: ${e.message}")
-        } finally {
-            engine = null
         }
     }
 }

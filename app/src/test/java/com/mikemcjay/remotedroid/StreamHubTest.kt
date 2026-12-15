@@ -1,6 +1,8 @@
 package com.mikemcjay.remotedroid
 
 import com.mikemcjay.remotedroid.data.VideoFramingMode
+import com.mikemcjay.remotedroid.server.BrowserTouchEvent
+import com.mikemcjay.remotedroid.server.BrowserTouchPointer
 import com.mikemcjay.remotedroid.server.StreamHub
 import com.mikemcjay.remotedroid.server.VideoFramingGeometry
 import com.mikemcjay.remotedroid.server.WebRtcManager
@@ -233,5 +235,96 @@ class StreamHubTest {
             }
         }
         assertTrue(sawIdr)
+    }
+
+    @Test
+    fun roundTripsTouchPacketWithActiveFraming() {
+        val framing = VideoFramingGeometry(
+            streamWidth = 1280,
+            streamHeight = 720,
+            marginWidth = 560,
+            marginHeight = 0,
+            cropX = 280,
+            cropY = 0,
+            activeWidth = 720,
+            activeHeight = 720
+        )
+        val touch = BrowserTouchEvent(
+            action = 5,
+            actionIndex = 1,
+            pointers = listOf(
+                BrowserTouchPointer(pointerId = 0, xPx = 0, yPx = 719),
+                BrowserTouchPointer(pointerId = 2, xPx = 360, yPx = 180)
+            )
+        )
+
+        val encoded = StreamHub.encodeTouchPacket(touch, framing)
+        assertNotNull(encoded)
+
+        val decoded = StreamHub.parseTouchPacket(encoded!!, framing)
+        assertNotNull(decoded)
+        assertEquals(5, decoded!!.action)
+        assertEquals(1, decoded.actionIndex)
+        assertEquals(2, decoded.pointers.size)
+        assertEquals(0, decoded.pointers[0].pointerId)
+        assertEquals(0, decoded.pointers[0].xPx)
+        assertEquals(719, decoded.pointers[0].yPx)
+        assertEquals(2, decoded.pointers[1].pointerId)
+        assertEquals(360, decoded.pointers[1].xPx)
+        assertEquals(180, decoded.pointers[1].yPx)
+    }
+
+    @Test
+    fun encodesAndBroadcastsAudioPacketsOnlyToAudioSubscribers() {
+        val hub = StreamHub()
+        val videoSub = hub.subscribe("video-only")
+        val pcm = byteArrayOf(10, 20, 30, 40)
+
+        assertFalse(hub.hasAudioSubscribers())
+        hub.broadcastAudioFrame(channelId = 4, sampleRate = 16000, channels = 1, pcmData = pcm)
+        assertNull(videoSub.tryReceive().getOrNull())
+
+        val audioSub = hub.subscribeAudio("receiver-1")
+        assertTrue(hub.hasAudioSubscribers())
+        hub.broadcastAudioFrame(channelId = 6, sampleRate = 48000, channels = 2, pcmData = pcm)
+
+        val pkt = audioSub.tryReceive().getOrNull()
+        assertNotNull(pkt)
+        val header = StreamHub.parseAudioPacketHeader(pkt!!)
+        assertNotNull(header)
+        assertEquals(6, header!!.channelId)
+        assertEquals(48000, header.sampleRate)
+        assertEquals(2, header.channels)
+        assertEquals(4, header.pcmLength)
+        assertArrayEquals(pcm, pkt.copyOfRange(header.pcmOffset, header.pcmOffset + header.pcmLength))
+        assertNull(videoSub.tryReceive().getOrNull())
+
+        hub.unsubscribeAudio("receiver-1")
+        assertFalse(hub.hasAudioSubscribers())
+    }
+
+    @Test
+    fun injectRemotePacketUpdatesFramingAndFeedsVideoSubscribers() {
+        val hub = StreamHub()
+        val sub = hub.subscribe("native-player")
+
+        val configJson = """{"width":1280,"height":720,"marginWidth":480,"marginHeight":0,"cropX":240,"cropY":0,"activeWidth":800,"activeHeight":720}"""
+        val configPkt = byteArrayOf(StreamHub.MSG_TYPE_CONFIG) + configJson.toByteArray(Charsets.UTF_8)
+        hub.injectRemotePacket(configPkt)
+
+        assertEquals(800, hub.activeFraming.activeWidth)
+        assertEquals(720, hub.activeFraming.activeHeight)
+        assertEquals(240, hub.activeFraming.cropX)
+
+        val spsIdr = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88.toByte())
+        val videoPkt = ByteArray(9 + spsIdr.size).apply {
+            this[0] = StreamHub.MSG_TYPE_VIDEO
+            System.arraycopy(spsIdr, 0, this, 9, spsIdr.size)
+        }
+        hub.injectRemotePacket(videoPkt)
+
+        assertEquals(StreamHub.MSG_TYPE_CONFIG, sub.tryReceive().getOrNull()!![0])
+        assertEquals(StreamHub.MSG_TYPE_VIDEO, sub.tryReceive().getOrNull()!![0])
+        assertEquals(2, hub.getCachedReconnectPackets().size)
     }
 }

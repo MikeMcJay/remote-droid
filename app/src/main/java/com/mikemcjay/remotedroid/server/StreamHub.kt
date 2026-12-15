@@ -6,10 +6,19 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+data class AudioFrameHeader(
+    val channelId: Int,
+    val sampleRate: Int,
+    val channels: Int,
+    val pcmOffset: Int,
+    val pcmLength: Int
+)
 
 data class BrowserTouchPointer(
     val pointerId: Int,
@@ -53,10 +62,13 @@ class StreamHub {
     companion object {
         const val MSG_TYPE_CONFIG: Byte = 0x01
         const val MSG_TYPE_VIDEO: Byte = 0x02
+        const val MSG_TYPE_AUDIO: Byte = 0x03
         const val MSG_TYPE_STATUS: Byte = 0x04
         const val MSG_TYPE_TOUCH: Byte = 0x10
         const val MSG_TYPE_PING: Byte = 0x12
 
+        const val AUDIO_HEADER_BYTES = 7
+        private const val AUDIO_QUEUE_CAPACITY = 24
         private const val MIN_ACTIVE_WIDTH_FRACTION = 0.25
         private const val MIN_ACTIVE_HEIGHT_FRACTION = 0.30
         private const val MIN_ACTIVE_WIDTH_PX = 320
@@ -67,6 +79,12 @@ class StreamHub {
         private val VIEWPORT_WIDTH_REGEX = Regex("\"width\"\\s*:\\s*(\\d+)")
         private val VIEWPORT_HEIGHT_REGEX = Regex("\"height\"\\s*:\\s*(\\d+)")
         private val VIEWPORT_MODE_REGEX = Regex("\"framingMode\"\\s*:\\s*\"([A-Za-z0-9_]+)\"")
+        private val CONFIG_MARGIN_W_REGEX = Regex("\"marginWidth\"\\s*:\\s*(\\d+)")
+        private val CONFIG_MARGIN_H_REGEX = Regex("\"marginHeight\"\\s*:\\s*(\\d+)")
+        private val CONFIG_CROP_X_REGEX = Regex("\"cropX\"\\s*:\\s*(\\d+)")
+        private val CONFIG_CROP_Y_REGEX = Regex("\"cropY\"\\s*:\\s*(\\d+)")
+        private val CONFIG_ACTIVE_W_REGEX = Regex("\"activeWidth\"\\s*:\\s*(\\d+)")
+        private val CONFIG_ACTIVE_H_REGEX = Regex("\"activeHeight\"\\s*:\\s*(\\d+)")
 
         /**
          * Computes Android Auto symmetric margins so the active viewport inside [baseWidth]x[baseHeight]
@@ -188,6 +206,98 @@ class StreamHub {
             )
         }
 
+        /**
+         * Encodes [event] relative to [framing] using the same 0..65535 normalized packet format
+         * expected by [WebServer] and [RelayClient].
+         */
+        fun encodeTouchPacket(
+            event: BrowserTouchEvent,
+            framing: VideoFramingGeometry
+        ): ByteArray? {
+            val activeW = framing.activeWidth
+            val activeH = framing.activeHeight
+            if (activeW <= 0 || activeH <= 0 || event.pointers.isEmpty()) return null
+            val pointers = event.pointers.take(255)
+            val buf = ByteBuffer.allocate(4 + pointers.size * 5).order(ByteOrder.BIG_ENDIAN)
+            buf.put(MSG_TYPE_TOUCH)
+            buf.put((event.action and 0xFF).toByte())
+            buf.put((event.actionIndex.coerceIn(0, pointers.lastIndex) and 0xFF).toByte())
+            buf.put((pointers.size and 0xFF).toByte())
+            val maxX = (activeW - 1).coerceAtLeast(1)
+            val maxY = (activeH - 1).coerceAtLeast(1)
+            for (p in pointers) {
+                val xNorm = if (activeW <= 1) 0 else ((p.xPx.coerceIn(0, maxX) / maxX.toDouble()) * 65535.0)
+                    .roundToInt()
+                    .coerceIn(0, 65535)
+                val yNorm = if (activeH <= 1) 0 else ((p.yPx.coerceIn(0, maxY) / maxY.toDouble()) * 65535.0)
+                    .roundToInt()
+                    .coerceIn(0, 65535)
+                buf.put((p.pointerId and 0xFF).toByte())
+                buf.putShort(xNorm.toShort())
+                buf.putShort(yNorm.toShort())
+            }
+            return buf.array()
+        }
+
+        fun encodeAudioPacket(
+            channelId: Int,
+            sampleRate: Int,
+            channels: Int,
+            pcmData: ByteArray,
+            offset: Int = 0,
+            length: Int = pcmData.size - offset
+        ): ByteArray? {
+            if (offset < 0 || length <= 0 || offset + length > pcmData.size) return null
+            val packet = ByteArray(AUDIO_HEADER_BYTES + length)
+            val buf = ByteBuffer.wrap(packet).order(ByteOrder.BIG_ENDIAN)
+            buf.put(MSG_TYPE_AUDIO)
+            buf.put((channelId and 0xFF).toByte())
+            buf.putInt(sampleRate)
+            buf.put((channels and 0xFF).toByte())
+            System.arraycopy(pcmData, offset, packet, AUDIO_HEADER_BYTES, length)
+            return packet
+        }
+
+        fun parseAudioPacketHeader(bytes: ByteArray): AudioFrameHeader? {
+            if (bytes.size <= AUDIO_HEADER_BYTES || bytes[0] != MSG_TYPE_AUDIO) return null
+            val buf = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+            val channelId = bytes[1].toInt() and 0xFF
+            val sampleRate = buf.getInt(2)
+            val channels = bytes[6].toInt() and 0xFF
+            if (sampleRate <= 0 || channels <= 0) return null
+            return AudioFrameHeader(
+                channelId = channelId,
+                sampleRate = sampleRate,
+                channels = channels,
+                pcmOffset = AUDIO_HEADER_BYTES,
+                pcmLength = bytes.size - AUDIO_HEADER_BYTES
+            )
+        }
+
+        fun parseConfigFraming(packet: ByteArray): VideoFramingGeometry? {
+            if (packet.size <= 1 || packet[0] != MSG_TYPE_CONFIG) return null
+            val text = packet.copyOfRange(1, packet.size).toString(Charsets.UTF_8)
+            val w = VIEWPORT_WIDTH_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+            val h = VIEWPORT_HEIGHT_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: return null
+            if (w <= 0 || h <= 0) return null
+            val marginW = CONFIG_MARGIN_W_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val marginH = CONFIG_MARGIN_H_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val cropX = CONFIG_CROP_X_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val cropY = CONFIG_CROP_Y_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val activeW = CONFIG_ACTIVE_W_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: w
+            val activeH = CONFIG_ACTIVE_H_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull() ?: h
+            return VideoFramingGeometry(
+                streamWidth = w,
+                streamHeight = h,
+                marginWidth = marginW,
+                marginHeight = marginH,
+                cropX = cropX,
+                cropY = cropY,
+                activeWidth = activeW.coerceAtLeast(1),
+                activeHeight = activeH.coerceAtLeast(1)
+            )
+        }
+
         fun containsIdrOrConfigNalu(annexB: ByteArray, offset: Int = 0): Boolean =
             containsNaluType(annexB, offset, includeIdr = true)
 
@@ -223,6 +333,7 @@ class StreamHub {
     )
 
     private val subscribers = ConcurrentHashMap<String, SubscriberEntry>()
+    private val audioSubscribers = ConcurrentHashMap<String, Channel<ByteArray>>()
     private val _clientCount = MutableStateFlow(0)
     val clientCount: StateFlow<Int> = _clientCount.asStateFlow()
 
@@ -283,6 +394,22 @@ class StreamHub {
         _clientCount.value = subscribers.size
     }
 
+    fun subscribeAudio(clientId: String): Channel<ByteArray> {
+        audioSubscribers.remove(clientId)?.close()
+        val channel = Channel<ByteArray>(
+            capacity = AUDIO_QUEUE_CAPACITY,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
+        audioSubscribers[clientId] = channel
+        return channel
+    }
+
+    fun unsubscribeAudio(clientId: String) {
+        audioSubscribers.remove(clientId)?.close()
+    }
+
+    fun hasAudioSubscribers(): Boolean = audioSubscribers.isNotEmpty()
+
     fun updateStreamConfig(
         width: Int,
         height: Int,
@@ -336,13 +463,57 @@ class StreamHub {
         System.arraycopy(annexB, 0, packet, 9, annexB.size)
 
         val hasCodecConfig = containsCodecConfigNalu(annexB)
+        val isImportant = containsIdrOrConfigNalu(annexB)
+        encodedFrameListener?.invoke(annexB, timestampUs, isImportant, hasCodecConfig)
+        broadcastVideoPacket(packet, hasCodecConfig, isImportant)
+    }
+
+    fun broadcastAudioFrame(
+        channelId: Int,
+        sampleRate: Int,
+        channels: Int,
+        pcmData: ByteArray,
+        offset: Int = 0,
+        length: Int = pcmData.size - offset
+    ) {
+        if (audioSubscribers.isEmpty()) return
+        val packet = encodeAudioPacket(channelId, sampleRate, channels, pcmData, offset, length) ?: return
+        audioSubscribers.values.forEach { it.trySend(packet) }
+    }
+
+    /**
+     * Feeds an already-framed wire packet from a remote phone host into this local [StreamHub]
+     * so [HardwareH264Player] can decode it identically to a local AAP session.
+     */
+    fun injectRemotePacket(packet: ByteArray) {
+        if (packet.isEmpty()) return
+        when (packet[0]) {
+            MSG_TYPE_CONFIG -> {
+                parseConfigFraming(packet)?.let { activeFraming = it }
+                cachedConfigPacket = packet
+                broadcastControl(packet)
+            }
+            MSG_TYPE_STATUS -> {
+                cachedStatusPacket = packet
+                broadcastControl(packet)
+            }
+            MSG_TYPE_VIDEO -> {
+                if (packet.size <= 9) return
+                val hasCodecConfig = containsCodecConfigNalu(packet, offset = 9)
+                val isImportant = containsIdrOrConfigNalu(packet, offset = 9)
+                broadcastVideoPacket(packet, hasCodecConfig, isImportant)
+            }
+        }
+    }
+
+    private fun broadcastVideoPacket(
+        packet: ByteArray,
+        hasCodecConfig: Boolean,
+        isImportant: Boolean
+    ) {
         if (hasCodecConfig) {
             cachedCodecConfigFrame = packet
         }
-
-        val isImportant = containsIdrOrConfigNalu(annexB)
-        encodedFrameListener?.invoke(annexB, timestampUs, isImportant, hasCodecConfig)
-
         if (subscribers.isNotEmpty()) {
             subscribers.values.forEach { entry ->
                 sendWithRealTimeBackpressure(entry, packet, isImportant, hasCodecConfig)

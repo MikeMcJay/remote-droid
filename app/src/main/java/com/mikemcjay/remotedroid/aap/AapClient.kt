@@ -84,6 +84,7 @@ class AapClient(
     @Volatile
     private var activeVideoSession = 0
     private val activeAudioSessions = HashMap<Int, Int>()
+    private val activeAudioFormats = HashMap<Int, Pair<Int, Int>>()
     private val audioTracks = HashMap<Int, AudioTrack>()
 
     @Volatile
@@ -733,10 +734,25 @@ class AapClient(
                 sendAvMediaAck(ch, activeAudioSessions[ch] ?: 0, out, tls)
                 val offset = if (msg.messageId == AapProtocol.MSG_MEDIA_WITH_TIMESTAMP) 8 else 0
                 if (msg.body.size > offset) {
-                    val track = synchronized(audioTracks) { audioTracks[ch] }
-                    track?.let {
-                        runCatching {
-                            it.write(msg.body, offset, msg.body.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+                    val pcmLen = msg.body.size - offset
+                    val format = synchronized(audioTracks) { activeAudioFormats[ch] }
+                    if (format != null) {
+                        streamHub.broadcastAudioFrame(
+                            channelId = ch,
+                            sampleRate = format.first,
+                            channels = format.second,
+                            pcmData = msg.body,
+                            offset = offset,
+                            length = pcmLen
+                        )
+                    }
+                    // Suppress phone speaker playback while a native Receiver is pulling audio so they don't echo.
+                    if (!streamHub.hasAudioSubscribers()) {
+                        val track = synchronized(audioTracks) { audioTracks[ch] }
+                        track?.let {
+                            runCatching {
+                                it.write(msg.body, offset, pcmLen, AudioTrack.WRITE_NON_BLOCKING)
+                            }
                         }
                     }
                 }
@@ -782,6 +798,7 @@ class AapClient(
                 .build()
             track.play()
             synchronized(audioTracks) {
+                activeAudioFormats[channelId] = sampleRate to (if (isMedia) 2 else 1)
                 audioTracks[channelId] = track
             }
         }.onFailure { err ->
@@ -790,7 +807,10 @@ class AapClient(
     }
 
     private fun stopAudioOutputTrack(channelId: Int) {
-        val track = synchronized(audioTracks) { audioTracks.remove(channelId) } ?: return
+        val track = synchronized(audioTracks) {
+            activeAudioFormats.remove(channelId)
+            audioTracks.remove(channelId)
+        } ?: return
         runCatching {
             track.pause()
             track.flush()
@@ -801,6 +821,7 @@ class AapClient(
     private fun stopAllAudioOutputTracks() {
         val tracks = synchronized(audioTracks) {
             val copy = audioTracks.values.toList()
+            activeAudioFormats.clear()
             audioTracks.clear()
             copy
         }

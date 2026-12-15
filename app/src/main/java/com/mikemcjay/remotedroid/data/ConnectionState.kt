@@ -23,6 +23,16 @@ enum class RelayStatus(val label: String) {
     ERROR("Relay Disconnected")
 }
 
+data class DiscoveredHost(
+    val serviceName: String,
+    val host: String,
+    val port: Int,
+    val sourceMode: String = ""
+) {
+    val endpoint: String
+        get() = "$host:$port"
+}
+
 data class ConnectionState(
     val serviceStatus: PipelineStatus = PipelineStatus.STOPPED,
     val aapStatus: AapStatus = AapStatus.DISCONNECTED,
@@ -31,6 +41,7 @@ data class ConnectionState(
     val serverActive: Boolean = false,
     val connectedClients: Int = 0,
     val hotspotIps: List<String> = emptyList(),
+    val discoveredHosts: List<DiscoveredHost> = emptyList(),
     val primaryUrl: String = "",
     val vpnUrl: String = "",
     val httpTestUrl: String = "",

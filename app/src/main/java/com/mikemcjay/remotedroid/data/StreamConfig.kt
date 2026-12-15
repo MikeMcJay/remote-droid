@@ -33,13 +33,17 @@ enum class StreamSourceMode(val label: String, val description: String) {
 
 enum class ConnectionMode(val label: String) {
     LOCAL_DISPLAY("On-Device Player"),
+    RECEIVER("Receiver (From Phone)"),
     LOCAL_HOTSPOT("Local Server"),
     DOMAIN_RELAY("Cloud Relay"),
     HYBRID_WEBRTC("Hybrid WebRTC"),
     BOTH("Both");
 
     val usesLocalDisplay: Boolean
-        get() = this == LOCAL_DISPLAY
+        get() = this == LOCAL_DISPLAY || this == RECEIVER
+
+    val isReceiver: Boolean
+        get() = this == RECEIVER
 
     val usesRelay: Boolean
         get() = this == HYBRID_WEBRTC || this == DOMAIN_RELAY || this == BOTH
@@ -98,5 +102,7 @@ data class StreamConfig(
     val nightMode: Boolean = true,
     val isParked: Boolean = true,
     val appDarkMode: Boolean = false,
-    val enableMediaAudio: Boolean = false
+    val enableMediaAudio: Boolean = false,
+    val receiverHostUrl: String = "",
+    val receiverPlayAudio: Boolean = true
 )

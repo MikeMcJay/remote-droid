@@ -29,7 +29,8 @@ class RelayClient(
     private val onTouchEvent: (BrowserTouchEvent) -> Unit,
     private val onRelayStatusChanged: (RelayStatus, String?) -> Unit,
     private val onViewportReported: (ViewportReport) -> Unit = {},
-    private val onSignalingMessage: (String) -> Unit = {}
+    private val onSignalingMessage: (String) -> Unit = {},
+    private val onParkedChanged: (Boolean) -> Unit = {}
 ) {
     companion object {
         private const val TAG = "RelayClient"
@@ -172,6 +173,12 @@ class RelayClient(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 StreamHub.parseViewportMessage(text)?.let(onViewportReported)
+                if (text.contains("\"parked-state\"")) {
+                    val json = runCatching { org.json.JSONObject(text) }.getOrNull()
+                    if (json?.optString("type") == "parked-state" && json.has("isParked")) {
+                        onParkedChanged(json.optBoolean("isParked", true))
+                    }
+                }
                 parseActiveWssViewers(text)?.let { count ->
                     val prev = activeWssViewers
                     activeWssViewers = count

@@ -213,6 +213,43 @@ fun SettingsScreen(
             }
         }
 
+        // Receiver Mode (Phone -> Tablet streaming)
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Receiver Mode (From Phone)",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Use a tablet without Android Auto installed as a dedicated native display by connecting to a phone running RemoteDroid Local Server (or Cloud Relay).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = config.receiverHostUrl,
+                    onValueChange = { url -> onUpdateConfig { it.copy(receiverHostUrl = url) } },
+                    enabled = !lockedWhileRunning,
+                    label = { Text("Phone Host IP:Port or URL") },
+                    placeholder = { Text("192.168.43.1:8443") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                ToggleSettingRow(
+                    title = "Play Streamed Audio on Receiver",
+                    subtitle = "Forward Android Auto guidance and media audio from your phone to this tablet's speakers",
+                    checked = config.receiverPlayAudio,
+                    enabled = !lockedWhileRunning,
+                    onCheckedChange = { checked -> onUpdateConfig { it.copy(receiverPlayAudio = checked) } }
+                )
+            }
+        }
+
         // Domain Relay (Port 443 HTTPS)
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(

@@ -29,6 +29,8 @@ object SettingsRepository {
     private const val KEY_IS_PARKED = "is_parked"
     private const val KEY_APP_DARK_MODE = "app_dark_mode"
     private const val KEY_ENABLE_MEDIA_AUDIO = "enable_media_audio"
+    private const val KEY_RECEIVER_HOST_URL = "receiver_host_url"
+    private const val KEY_RECEIVER_PLAY_AUDIO = "receiver_play_audio"
 
     fun load(context: Context): StreamConfig {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -64,7 +66,9 @@ object SettingsRepository {
             nightMode = prefs.getBoolean(KEY_NIGHT_MODE, defaults.nightMode),
             isParked = prefs.getBoolean(KEY_IS_PARKED, defaults.isParked),
             appDarkMode = prefs.getBoolean(KEY_APP_DARK_MODE, defaults.appDarkMode),
-            enableMediaAudio = prefs.getBoolean(KEY_ENABLE_MEDIA_AUDIO, defaults.enableMediaAudio)
+            enableMediaAudio = prefs.getBoolean(KEY_ENABLE_MEDIA_AUDIO, defaults.enableMediaAudio),
+            receiverHostUrl = prefs.getString(KEY_RECEIVER_HOST_URL, defaults.receiverHostUrl) ?: defaults.receiverHostUrl,
+            receiverPlayAudio = prefs.getBoolean(KEY_RECEIVER_PLAY_AUDIO, defaults.receiverPlayAudio)
         )
     }
 
@@ -94,6 +98,8 @@ object SettingsRepository {
             .putBoolean(KEY_IS_PARKED, config.isParked)
             .putBoolean(KEY_APP_DARK_MODE, config.appDarkMode)
             .putBoolean(KEY_ENABLE_MEDIA_AUDIO, config.enableMediaAudio)
+            .putString(KEY_RECEIVER_HOST_URL, config.receiverHostUrl)
+            .putBoolean(KEY_RECEIVER_PLAY_AUDIO, config.receiverPlayAudio)
             .apply()
     }
 

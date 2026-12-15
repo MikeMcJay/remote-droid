@@ -28,11 +28,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -44,8 +47,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,10 +68,12 @@ import androidx.compose.ui.unit.dp
 import com.mikemcjay.remotedroid.data.AapStatus
 import com.mikemcjay.remotedroid.data.ConnectionMode
 import com.mikemcjay.remotedroid.data.ConnectionState
+import com.mikemcjay.remotedroid.data.DeviceCapabilities
 import com.mikemcjay.remotedroid.data.PipelineStatus
 import com.mikemcjay.remotedroid.data.RelayStatus
 import com.mikemcjay.remotedroid.data.StreamConfig
 import com.mikemcjay.remotedroid.data.StreamSourceMode
+import com.mikemcjay.remotedroid.server.HostDiscoveryManager
 import com.mikemcjay.remotedroid.service.RemoteDroidRuntime
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -83,6 +91,27 @@ fun DashboardScreen(
     val isRunning = state.serviceStatus == PipelineStatus.RUNNING ||
         state.serviceStatus == PipelineStatus.STARTING
     var showQr by remember { mutableStateOf(false) }
+    val androidAutoInstalled = remember(context) { DeviceCapabilities.isAndroidAutoInstalled(context) }
+
+    DisposableEffect(isRunning, config.connectionMode) {
+        val discovery = if (!isRunning && config.connectionMode.isReceiver) {
+            HostDiscoveryManager(context).apply {
+                startDiscovery { hosts ->
+                    RemoteDroidRuntime.updateState { it.copy(discoveredHosts = hosts) }
+                    if (hosts.size == 1 && RemoteDroidRuntime.config.value.receiverHostUrl.isBlank()) {
+                        RemoteDroidRuntime.updateConfig { cfg ->
+                            cfg.copy(receiverHostUrl = hosts.first().endpoint)
+                        }
+                    }
+                }
+            }
+        } else {
+            null
+        }
+        onDispose {
+            discovery?.stopDiscovery()
+        }
+    }
 
     Column(
         modifier = modifier
@@ -120,10 +149,22 @@ fun DashboardScreen(
                     )
                     Text(
                         text = when (state.serviceStatus) {
-                            PipelineStatus.RUNNING -> "Streaming Server Active"
-                            PipelineStatus.STARTING -> "Starting Pipeline..."
+                            PipelineStatus.RUNNING -> if (config.connectionMode.isReceiver) {
+                                "Receiver Session Active"
+                            } else {
+                                "Streaming Server Active"
+                            }
+                            PipelineStatus.STARTING -> if (config.connectionMode.isReceiver) {
+                                "Connecting Receiver..."
+                            } else {
+                                "Starting Pipeline..."
+                            }
                             PipelineStatus.ERROR -> "Error"
-                            PipelineStatus.STOPPED -> "Server Stopped"
+                            PipelineStatus.STOPPED -> if (config.connectionMode.isReceiver) {
+                                "Receiver Idle"
+                            } else {
+                                "Server Stopped"
+                            }
                         },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
@@ -144,23 +185,72 @@ fun DashboardScreen(
                     )
                 }
 
-                // Stream source quick switcher
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    StreamSourceMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = config.sourceMode == mode,
-                            onClick = { if (!isRunning) onSelectSourceMode(mode) },
-                            enabled = !isRunning,
-                            label = {
+                // Stream source quick switcher (host modes only; Receiver displays whatever the phone streams)
+                if (!config.connectionMode.isReceiver) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StreamSourceMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = config.sourceMode == mode,
+                                onClick = { if (!isRunning) onSelectSourceMode(mode) },
+                                enabled = !isRunning,
+                                label = {
+                                    Text(
+                                        text = if (mode == StreamSourceMode.ANDROID_AUTO) "Android Auto" else "Test Stream",
+                                        maxLines = 1
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                // Warn clearly on tablets / devices where Android Auto is not installed
+                if (!androidAutoInstalled && !config.connectionMode.isReceiver && config.sourceMode == StreamSourceMode.ANDROID_AUTO) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WarningAmber,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Text(
-                                    text = if (mode == StreamSourceMode.ANDROID_AUTO) "Android Auto" else "Test Stream",
-                                    maxLines = 1
+                                    text = "Android Auto is not installed on this device",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
                             }
-                        )
+                            Text(
+                                text = "Use Receiver Mode to stream Android Auto wirelessly from a phone running RemoteDroid, or choose Test Stream for local playback checks.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            if (!isRunning) {
+                                FilledTonalButton(
+                                    onClick = { onSelectConnectionMode(ConnectionMode.RECEIVER) }
+                                ) {
+                                    Icon(Icons.Default.Devices, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Switch to Receiver Mode")
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -172,6 +262,7 @@ fun DashboardScreen(
                 ) {
                     listOf(
                         ConnectionMode.LOCAL_DISPLAY,
+                        ConnectionMode.RECEIVER,
                         ConnectionMode.LOCAL_HOTSPOT,
                         ConnectionMode.DOMAIN_RELAY,
                         ConnectionMode.HYBRID_WEBRTC
@@ -181,6 +272,87 @@ fun DashboardScreen(
                             onClick = { if (!isRunning) onSelectConnectionMode(mode) },
                             enabled = !isRunning,
                             label = { Text(mode.label, maxLines = 1) }
+                        )
+                    }
+                }
+
+                if (config.connectionMode.isReceiver) {
+                    OutlinedTextField(
+                        value = config.receiverHostUrl,
+                        onValueChange = { hostUrl ->
+                            RemoteDroidRuntime.updateConfig { it.copy(receiverHostUrl = hostUrl) }
+                        },
+                        enabled = !isRunning,
+                        label = { Text("Phone Host IP or URL (e.g. 192.168.43.1:8443)") },
+                        placeholder = { Text("192.168.43.1:8443") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "Play streamed audio on this device",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Switch(
+                            checked = config.receiverPlayAudio,
+                            enabled = !isRunning,
+                            onCheckedChange = { play ->
+                                RemoteDroidRuntime.updateConfig { it.copy(receiverPlayAudio = play) }
+                            }
+                        )
+                    }
+
+                    if (!isRunning) {
+                        if (state.discoveredHosts.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "Nearby RemoteDroid Hosts (tap to select):",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    state.discoveredHosts.forEach { host ->
+                                        FilterChip(
+                                            selected = config.receiverHostUrl.trim() == host.endpoint,
+                                            onClick = {
+                                                RemoteDroidRuntime.updateConfig {
+                                                    it.copy(receiverHostUrl = host.endpoint)
+                                                }
+                                            },
+                                            label = { Text("${host.serviceName} (${host.endpoint})") }
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = "Scanning Wi-Fi / Hotspot for RemoteDroid phones running Local Server...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (!isRunning && config.receiverHostUrl.isBlank()) {
+                        Text(
+                            text = "Start Local Server on your phone, join the same Wi-Fi or Hotspot, and select a discovered host or type its IP:port above.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
                         )
                     }
                 }
@@ -225,7 +397,12 @@ fun DashboardScreen(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (isRunning) "Stop Streaming" else "Start Streaming",
+                        text = when {
+                            isRunning && config.connectionMode.isReceiver -> "Stop Receiver"
+                            isRunning -> "Stop Streaming"
+                            config.connectionMode.isReceiver -> "Connect & Launch Player"
+                            else -> "Start Streaming"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
@@ -410,7 +587,7 @@ fun DashboardScreen(
             ) {
                 Icon(Icons.Default.DirectionsCar, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Android Auto", maxLines = 1)
+                Text(if (androidAutoInstalled) "Android Auto" else "AA Not Installed", maxLines = 1)
             }
         }
     }

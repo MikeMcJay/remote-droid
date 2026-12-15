@@ -38,8 +38,13 @@ fun SetupGuideScreen(modifier: Modifier = Modifier) {
         GuideSectionHeader("Streaming Modes")
         GuideCard(
             title = "On-Device Player (Default)",
-            subtitle = "Best for tablets or phones acting directly as an Android Auto display",
+            subtitle = "Best for phones or GMS tablets that can run Android Auto locally",
             body = "Decodes Android Auto's H.264 video stream locally via hardware MediaCodec with zero network latency. Select On-Device Player on the Dashboard and tap Start Streaming to launch the full-screen player automatically. Press the system Back button during playback to open the floating HUD (switch Auto/Crop/Stretch/16:9 framing, toggle Parked/Driving sensors live, return to Dashboard, or Stop)."
+        )
+        GuideCard(
+            title = "Receiver (From Phone)",
+            subtitle = "Best for Wi-Fi tablets or devices without Android Auto installed",
+            body = "Turns this tablet into a native Android Auto display without needing Android Auto or Google Play Services on the tablet. Start Local Server on your phone (with Head Unit Server running on the phone), connect the tablet to your phone's hotspot or the same Wi-Fi, select Receiver (From Phone) on the tablet, tap the auto-discovered phone host (or type IP:8443), and tap Connect & Launch Player. Touch, viewport framing, audio, and Parked/Driving toggles sync directly with your phone."
         )
         GuideCard(
             title = "Local Server",

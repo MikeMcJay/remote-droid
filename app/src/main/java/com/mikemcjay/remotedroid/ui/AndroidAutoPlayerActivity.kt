@@ -70,6 +70,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.mikemcjay.remotedroid.data.AapStatus
 import com.mikemcjay.remotedroid.data.PipelineStatus
+import com.mikemcjay.remotedroid.data.StreamSourceMode
 import com.mikemcjay.remotedroid.data.VideoFramingMode
 import com.mikemcjay.remotedroid.player.HardwareH264Player
 import com.mikemcjay.remotedroid.player.PlayerStreamConfig
@@ -408,7 +409,11 @@ private fun AndroidAutoPlayerScreen(
                         )
                     }
                     Text(
-                        text = if (decoderError != null) "Decoder Error" else "Android Auto Display",
+                        text = when {
+                            decoderError != null -> "Decoder Error"
+                            config.connectionMode.isReceiver -> "Android Auto Receiver"
+                            else -> "Android Auto Display"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White
@@ -420,7 +425,14 @@ private fun AndroidAutoPlayerScreen(
                         textAlign = TextAlign.Center
                     )
                     Text(
-                        text = "Ensure Android Auto Developer Settings -> Start head unit server is active on this device.",
+                        text = when {
+                            config.connectionMode.isReceiver ->
+                                "Start Local Server on your phone, connect both devices to the same hotspot/Wi-Fi, and verify the phone address."
+                            config.sourceMode == StreamSourceMode.SYNTHETIC_TEST ->
+                                "Generating live H.264 test card on this device."
+                            else ->
+                                "Ensure Android Auto Developer Settings -> Start head unit server is active on this device."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF94A3B8),
                         textAlign = TextAlign.Center
