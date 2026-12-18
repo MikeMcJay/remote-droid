@@ -85,7 +85,7 @@ data class StreamConfig(
     val framingMode: VideoFramingMode = VideoFramingMode.ADAPTIVE,
     val connectionMode: ConnectionMode = ConnectionMode.LOCAL_DISPLAY,
     val relayBaseUrl: String = "",
-    val relayRoomId: String = "tesla1",
+    val relayRoomId: String = "stream1",
     val relaySecret: String = "change-me",
     val serverPort: Int = 8443,
     val customDomain: String = "stream.remotedroid.local",

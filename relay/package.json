@@ -1,7 +1,7 @@
 {
   "name": "remotedroid-relay",
   "version": "1.0.0",
-  "description": "Lightweight HTTPS/WSS WebSocket relay for RemoteDroid (Android Auto to Tesla browser)",
+  "description": "Lightweight HTTPS/WSS WebSocket relay for RemoteDroid (Android Auto to any browser)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"

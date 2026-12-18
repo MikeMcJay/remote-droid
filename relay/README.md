@@ -1,6 +1,6 @@
 # RemoteDroid Domain Relay (Port 443 HTTPS)
 
-Because Tesla's built-in browser blocks RFC1918 local IPs (`10.x` / `192.168.x`) and Samsung Android 15 tethering blocks incoming hotspot connections to local `VpnService` TUN IPs (`9.9.0.1`), this lightweight relay lets both your phone and Tesla connect over standard **HTTPS port `443`** on your purchased domain.
+Because some built-in browsers block RFC1918 local IPs (`10.x` / `192.168.x`) and mobile tethering can block incoming hotspot connections to local `VpnService` TUN IPs (`9.9.0.1`), this lightweight relay lets both your host phone and any target browser connect over standard **HTTPS port `443`** on your domain.
 
 ---
 
@@ -39,7 +39,7 @@ If your domain uses Cloudflare DNS, you can run the relay right on your Mac:
 1. Open **Settings -> Domain Relay Uplink (Port 443)** in RemoteDroid.
 2. Enter:
    - **Relay Base URL:** `https://stream.yourdomain.com`
-   - **Room ID:** e.g. `tesla1`
+   - **Room ID:** e.g. `stream1`
    - **Relay Ingest Secret:** matching `RELAY_SECRET`
-3. On the **Dashboard**, select **Domain Relay (443)** and tap **Start Streaming**.
-4. Open `https://stream.yourdomain.com/?room=tesla1` in your Tesla browser.
+3. On the **Dashboard**, select **Cloud Relay** (or **Hybrid WebRTC**) and tap **Start Streaming**.
+4. Open `https://stream.yourdomain.com/?room=stream1` in your target browser.

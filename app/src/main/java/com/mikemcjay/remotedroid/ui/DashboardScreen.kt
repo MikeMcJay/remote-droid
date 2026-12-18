@@ -423,7 +423,7 @@ fun DashboardScreen(
             }
         }
 
-        // Tesla Browser URL Card
+        // Browser Stream URL Card
         if (isRunning && (state.relayBrowserUrl.isNotBlank() || state.primaryUrl.isNotBlank())) {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -431,14 +431,14 @@ fun DashboardScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Open in Tesla Browser",
+                        text = "Open in Browser",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold
                     )
 
                     if (state.relayBrowserUrl.isNotBlank()) {
                         UrlCopyRow(
-                            label = "Domain Relay HTTPS (Port 443 — works on Tesla without VPN)",
+                            label = "Domain Relay HTTPS (Port 443)",
                             url = state.relayBrowserUrl,
                             onOpen = { openUrlInBrowser(context, state.relayBrowserUrl) },
                             onCopy = { copyToClipboard(context, state.relayBrowserUrl) },
@@ -448,7 +448,7 @@ fun DashboardScreen(
 
                     if (state.vpnUrl.isNotBlank() && state.vpnActive) {
                         UrlCopyRow(
-                            label = "Tesla Bridge HTTPS (Non-RFC1918 VPN IP)",
+                            label = "Local VPN Bridge HTTPS (Non-RFC1918 IP)",
                             url = state.vpnUrl,
                             onOpen = { openUrlInBrowser(context, state.vpnUrl) },
                             onCopy = { copyToClipboard(context, state.vpnUrl) },
@@ -520,7 +520,7 @@ fun DashboardScreen(
                             ) {
                                 Image(
                                     bitmap = it.asImageBitmap(),
-                                    contentDescription = "QR Code for Tesla URL",
+                                    contentDescription = "QR Code for Stream URL",
                                     modifier = Modifier
                                         .size(180.dp)
                                         .clip(RoundedCornerShape(12.dp))

@@ -49,12 +49,12 @@ fun SetupGuideScreen(modifier: Modifier = Modifier) {
         GuideCard(
             title = "Local Server",
             subtitle = "Direct hotspot / Wi-Fi streaming to an external browser with no cloud VPS",
-            body = "Starts the on-device HTTPS/WSS server and local WebRTC path over your Wi-Fi or mobile hotspot (turn off AP/Client isolation if your phone has that toggle). Connect the target browser to the same hotspot and open the HTTPS URL shown on the Dashboard, accepting the self-signed certificate prompt (or load your own .p12 TLS cert in Settings). Note: some Tesla browsers block private LAN IPs unless bridged via Settings -> Enable Local VPN Bridge."
+            body = "Starts the on-device HTTPS/WSS server and local WebRTC path over your Wi-Fi or mobile hotspot (turn off AP/Client isolation if your phone has that toggle). Connect the target browser to the same hotspot and open the HTTPS URL shown on the Dashboard, accepting the self-signed certificate prompt (or load your own .p12 TLS cert in Settings). Note: some restricted browsers block private LAN IPs unless bridged via Settings -> Enable Local VPN Bridge."
         )
         GuideCard(
             title = "Cloud Relay",
             subtitle = "Port 443 HTTPS relay via your own hosted server",
-            body = "Routes the stream through your own self-hosted relay/ server (Node/Docker) over standard HTTPS/WSS port 443—no private-IP or local VPN hurdles in the Tesla browser. In Settings -> Domain Relay Uplink, enter your own Relay Base URL (https://...), Room ID, and Relay Ingest Secret before starting, then open the generated room URL in the car browser."
+            body = "Routes the stream through your own self-hosted relay/ server (Node/Docker) over standard HTTPS/WSS port 443—no private-IP or local VPN hurdles in external browsers. In Settings -> Domain Relay Uplink, enter your own Relay Base URL (https://...), Room ID, and Relay Ingest Secret before starting, then open the generated room URL in your target browser."
         )
         GuideCard(
             title = "Hybrid WebRTC",

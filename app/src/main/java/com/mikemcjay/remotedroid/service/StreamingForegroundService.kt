@@ -426,7 +426,7 @@ class StreamingForegroundService : Service() {
                     if (config.connectionMode.usesLocalDisplay) {
                         "Android Auto player running on device"
                     } else {
-                        "Open $displayUrl in Tesla browser"
+                        "Open $displayUrl in your browser"
                     }
                 )
 
@@ -533,7 +533,7 @@ class StreamingForegroundService : Service() {
                 "RemoteDroid Streaming",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Active Android Auto to Tesla browser streaming session"
+                description = "Active Android Auto streaming session"
             }
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(channel)

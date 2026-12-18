@@ -29,8 +29,8 @@ class RemoteStreamClientTest {
             RemoteStreamClient.buildViewerWsUrl("http://192.168.43.1:8080")
         )
         assertEquals(
-            "wss://stream.example.com/ws?room=tesla1",
-            RemoteStreamClient.buildViewerWsUrl("https://stream.example.com/?room=tesla1")
+            "wss://stream.example.com/ws?room=stream1",
+            RemoteStreamClient.buildViewerWsUrl("https://stream.example.com/?room=stream1")
         )
         assertEquals(
             "wss://192.168.1.50:9443/ws",

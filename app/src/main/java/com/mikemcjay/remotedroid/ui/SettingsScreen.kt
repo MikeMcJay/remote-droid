@@ -262,7 +262,7 @@ fun SettingsScreen(
                     fontWeight = FontWeight.SemiBold
                 )
                 Text(
-                    text = "Point RemoteDroid at your purchased domain running the relay/ folder so your Tesla connects over standard HTTPS port 443 with no private-IP or VPN conflicts.",
+                    text = "Point RemoteDroid at your domain running the relay/ folder so any external browser connects over standard HTTPS port 443 with no private-IP or VPN conflicts.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

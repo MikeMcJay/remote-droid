@@ -70,7 +70,7 @@ class StreamHubTest {
 
     @Test
     fun computeFramingGeometryAdaptsNarrowAndWideViewportsWithEvenOffsets() {
-        // Portrait-ish shrunk Tesla panel (~3:4) on 1280x720 base
+        // Portrait-ish shrunk browser panel (~3:4) on 1280x720 base
         val narrow = StreamHub.computeFramingGeometry(
             baseWidth = 1280,
             baseHeight = 720,

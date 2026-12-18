@@ -8,7 +8,7 @@ data class AppVersionInfo(
     val versionCode: Long
 ) {
     companion object {
-        private const val FALLBACK_VERSION_NAME = "2.2.0"
+        private const val FALLBACK_VERSION_NAME = "2.3.0"
         private const val FALLBACK_VERSION_CODE = 12L
 
         /**

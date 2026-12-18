@@ -20,8 +20,8 @@ import okio.ByteString
 import okio.ByteString.Companion.toByteString
 
 /**
- * Outbound WebSocket uplink client connecting the Android phone to the public domain relay
- * (standard port 443 HTTPS/WSS) so Tesla browsers can connect without hitting local IP blocks
+ * Outbound WebSocket uplink client connecting the Android device to the public domain relay
+ * (standard port 443 HTTPS/WSS) so external browsers can connect without hitting local IP blocks
  * or Android hotspot firewall restrictions.
  */
 class RelayClient(

@@ -22,7 +22,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Generates a live hardware/software-encoded H.264 Annex-B test stream via MediaCodec
- * so users can verify the HTTPS + WebSocket + WebCodecs + Touch pipeline in Chrome/Tesla
+ * so users can verify the HTTPS + WebSocket + WebCodecs + Touch pipeline in any browser
  * independently of Android Auto's Head Unit Server.
  */
 class TestStreamGenerator(
