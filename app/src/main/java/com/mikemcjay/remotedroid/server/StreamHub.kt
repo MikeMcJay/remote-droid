@@ -299,12 +299,20 @@ class StreamHub {
         }
 
         fun containsIdrOrConfigNalu(annexB: ByteArray, offset: Int = 0): Boolean =
-            containsNaluType(annexB, offset, includeIdr = true)
+            containsNaluType(annexB, offset, includeConfig = true, includeIdr = true)
 
         fun containsCodecConfigNalu(annexB: ByteArray, offset: Int = 0): Boolean =
-            containsNaluType(annexB, offset, includeIdr = false)
+            containsNaluType(annexB, offset, includeConfig = true, includeIdr = false)
 
-        private fun containsNaluType(annexB: ByteArray, offset: Int, includeIdr: Boolean): Boolean {
+        fun containsIdrNalu(annexB: ByteArray, offset: Int = 0): Boolean =
+            containsNaluType(annexB, offset, includeConfig = false, includeIdr = true)
+
+        private fun containsNaluType(
+            annexB: ByteArray,
+            offset: Int,
+            includeConfig: Boolean,
+            includeIdr: Boolean
+        ): Boolean {
             var i = offset.coerceAtLeast(0)
             while (i + 3 < annexB.size) {
                 val scLen = when {
@@ -315,7 +323,9 @@ class StreamHub {
                 }
                 if (scLen > 0) {
                     val naluType = annexB[i + scLen].toInt() and 0x1F
-                    if (naluType == 7 || naluType == 8 || (includeIdr && naluType == 5)) {
+                    val matched = (includeConfig && (naluType == 7 || naluType == 8)) ||
+                        (includeIdr && naluType == 5)
+                    if (matched) {
                         return true
                     }
                     i += scLen + 1
@@ -347,6 +357,9 @@ class StreamHub {
     private var cachedCodecConfigFrame: ByteArray? = null
 
     @Volatile
+    private var cachedKeyframeFrame: ByteArray? = null
+
+    @Volatile
     private var cachedStatusPacket: ByteArray? = null
 
     @Volatile
@@ -376,16 +389,19 @@ class StreamHub {
     fun getCachedReconnectPackets(): List<ByteArray> = buildList {
         cachedConfigPacket?.let(::add)
         cachedStatusPacket?.let(::add)
-        cachedCodecConfigFrame?.let(::add)
+        val codecFrame = cachedCodecConfigFrame
+        val keyframe = cachedKeyframeFrame
+        codecFrame?.let(::add)
+        if (keyframe != null && keyframe !== codecFrame) {
+            add(keyframe)
+        }
     }
 
     fun subscribe(clientId: String): Channel<ByteArray> {
         val entry = SubscriberEntry()
         subscribers[clientId] = entry
         _clientCount.value = subscribers.size
-        cachedConfigPacket?.let { entry.channel.trySend(it) }
-        cachedStatusPacket?.let { entry.channel.trySend(it) }
-        cachedCodecConfigFrame?.let { entry.channel.trySend(it) }
+        getCachedReconnectPackets().forEach { entry.channel.trySend(it) }
         return entry.channel
     }
 
@@ -463,9 +479,10 @@ class StreamHub {
         System.arraycopy(annexB, 0, packet, 9, annexB.size)
 
         val hasCodecConfig = containsCodecConfigNalu(annexB)
-        val isImportant = containsIdrOrConfigNalu(annexB)
+        val hasIdr = containsIdrNalu(annexB)
+        val isImportant = hasCodecConfig || hasIdr
         encodedFrameListener?.invoke(annexB, timestampUs, isImportant, hasCodecConfig)
-        broadcastVideoPacket(packet, hasCodecConfig, isImportant)
+        broadcastVideoPacket(packet, hasCodecConfig, hasIdr, isImportant)
     }
 
     fun broadcastAudioFrame(
@@ -500,8 +517,9 @@ class StreamHub {
             MSG_TYPE_VIDEO -> {
                 if (packet.size <= 9) return
                 val hasCodecConfig = containsCodecConfigNalu(packet, offset = 9)
-                val isImportant = containsIdrOrConfigNalu(packet, offset = 9)
-                broadcastVideoPacket(packet, hasCodecConfig, isImportant)
+                val hasIdr = containsIdrNalu(packet, offset = 9)
+                val isImportant = hasCodecConfig || hasIdr
+                broadcastVideoPacket(packet, hasCodecConfig, hasIdr, isImportant)
             }
         }
     }
@@ -509,10 +527,17 @@ class StreamHub {
     private fun broadcastVideoPacket(
         packet: ByteArray,
         hasCodecConfig: Boolean,
+        hasIdr: Boolean,
         isImportant: Boolean
     ) {
         if (hasCodecConfig) {
             cachedCodecConfigFrame = packet
+            if (!hasIdr) {
+                cachedKeyframeFrame = null
+            }
+        }
+        if (hasIdr) {
+            cachedKeyframeFrame = packet
         }
         if (subscribers.isNotEmpty()) {
             subscribers.values.forEach { entry ->
@@ -547,6 +572,7 @@ class StreamHub {
 
     fun clearVideoCache() {
         cachedCodecConfigFrame = null
+        cachedKeyframeFrame = null
         frameCounter.set(0L)
         _framesSent.value = 0L
     }

@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
@@ -165,23 +167,32 @@ private fun AndroidAutoPlayerScreen(
         }
     }
 
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val player = remember {
         HardwareH264Player(
             onConfigChanged = { next ->
-                streamCfg = next
-                framingMode = next.framingMode
+                mainHandler.post {
+                    streamCfg = next
+                    framingMode = next.framingMode
+                }
             },
             onStatusChanged = { _, _ -> },
             onFirstFrameRendered = { _, _ ->
-                hasFirstFrame = true
-                decoderError = null
-                hudInteractionTick++
+                mainHandler.post {
+                    hasFirstFrame = true
+                    decoderError = null
+                    hudInteractionTick++
+                }
             },
             onFpsUpdated = { fps ->
-                currentFps = fps
+                mainHandler.post {
+                    currentFps = fps
+                }
             },
             onError = { err ->
-                decoderError = err
+                mainHandler.post {
+                    decoderError = err
+                }
             }
         )
     }
@@ -324,7 +335,13 @@ private fun AndroidAutoPlayerScreen(
                             return true
                         }
 
-                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                            if (!hasFirstFrame) {
+                                hasFirstFrame = true
+                                decoderError = null
+                                hudInteractionTick++
+                            }
+                        }
                     }
 
                     setOnTouchListener { view, event ->

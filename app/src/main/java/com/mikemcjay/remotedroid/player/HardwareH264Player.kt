@@ -42,10 +42,13 @@ class HardwareH264Player(
         private const val TAG = "HardwareH264Player"
         private const val SUBSCRIBER_ID = "local-native-player"
         private const val INPUT_TIMEOUT_US = 10_000L
+        private const val FIRST_FRAME_OUTPUT_TIMEOUT_US = 15_000L
+        private const val FIRST_FRAME_DRAIN_ATTEMPTS = 6
     }
 
     private val codecLock = Any()
     private var job: Job? = null
+    private var playerScope: CoroutineScope? = null
     private var attachedHub: StreamHub? = null
 
     @Volatile private var codec: MediaCodec? = null
@@ -53,6 +56,7 @@ class HardwareH264Player(
     @Volatile private var streamConfig = PlayerStreamConfig()
     @Volatile private var spsWithStartCode: ByteArray? = null
     @Volatile private var ppsWithStartCode: ByteArray? = null
+    @Volatile private var latestKeyframePacket: ByteArray? = null
     @Volatile private var configuredSignature: String? = null
     @Volatile private var waitingForKeyframe = true
     @Volatile private var hasRenderedFirstFrame = false
@@ -62,6 +66,7 @@ class HardwareH264Player(
 
     fun start(scope: CoroutineScope, streamHub: StreamHub) {
         stop()
+        playerScope = scope
         attachedHub = streamHub
         hasRenderedFirstFrame = false
         waitingForKeyframe = true
@@ -90,18 +95,29 @@ class HardwareH264Player(
     }
 
     fun setSurface(surface: Surface?) {
+        var replayKeyframe: ByteArray? = null
         synchronized(codecLock) {
             if (targetSurface === surface) return
             releaseCodecLocked()
             targetSurface = surface
             waitingForKeyframe = true
             hasRenderedFirstFrame = false
+            if (surface != null && surface.isValid) {
+                replayKeyframe = latestKeyframePacket
+            }
+        }
+        val pkt = replayKeyframe
+        if (pkt != null) {
+            playerScope?.launch(Dispatchers.Default) {
+                handleVideoPacket(pkt)
+            }
         }
     }
 
     fun stop() {
         job?.cancel()
         job = null
+        playerScope = null
         attachedHub?.unsubscribe(SUBSCRIBER_ID)
         attachedHub = null
         synchronized(codecLock) {
@@ -109,6 +125,7 @@ class HardwareH264Player(
             targetSurface = null
             spsWithStartCode = null
             ppsWithStartCode = null
+            latestKeyframePacket = null
             waitingForKeyframe = true
             hasRenderedFirstFrame = false
         }
@@ -188,6 +205,12 @@ class HardwareH264Player(
             }
         }
 
+        if (hasIdr) {
+            latestKeyframePacket = packet
+        } else if (configChanged) {
+            latestKeyframePacket = null
+        }
+
         val sps = spsWithStartCode ?: return
         val pps = ppsWithStartCode ?: return
 
@@ -233,13 +256,14 @@ class HardwareH264Player(
                         }
                     }
                 } else {
+                    drainOutputLocked(activeCodec, waitForFirstFrame = !hasRenderedFirstFrame)
                     if (!hasIdr) {
                         waitingForKeyframe = true
                     }
                     return
                 }
 
-                drainOutputLocked(activeCodec)
+                drainOutputLocked(activeCodec, waitForFirstFrame = !hasRenderedFirstFrame)
             } catch (e: IllegalStateException) {
                 Log.w(TAG, "MediaCodec state error, resetting for next IDR: ${e.message}")
                 releaseCodecLocked()
@@ -281,10 +305,16 @@ class HardwareH264Player(
         }
     }
 
-    private fun drainOutputLocked(activeCodec: MediaCodec) {
+    private fun drainOutputLocked(activeCodec: MediaCodec, waitForFirstFrame: Boolean) {
         val info = MediaCodec.BufferInfo()
+        var waitAttempts = if (waitForFirstFrame && !hasRenderedFirstFrame) FIRST_FRAME_DRAIN_ATTEMPTS else 0
         while (true) {
-            val outIdx = activeCodec.dequeueOutputBuffer(info, 0L)
+            val timeoutUs = if (!hasRenderedFirstFrame && waitAttempts > 0) {
+                FIRST_FRAME_OUTPUT_TIMEOUT_US
+            } else {
+                0L
+            }
+            val outIdx = activeCodec.dequeueOutputBuffer(info, timeoutUs)
             when {
                 outIdx >= 0 -> {
                     activeCodec.releaseOutputBuffer(outIdx, true)
@@ -305,6 +335,9 @@ class HardwareH264Player(
                 }
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     Log.d(TAG, "Decoder output format: ${activeCodec.outputFormat}")
+                }
+                outIdx == MediaCodec.INFO_TRY_AGAIN_LATER && !hasRenderedFirstFrame && waitAttempts > 0 -> {
+                    waitAttempts--
                 }
                 else -> break
             }

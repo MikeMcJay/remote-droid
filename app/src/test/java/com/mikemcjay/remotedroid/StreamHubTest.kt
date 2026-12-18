@@ -327,4 +327,28 @@ class StreamHubTest {
         assertEquals(StreamHub.MSG_TYPE_VIDEO, sub.tryReceive().getOrNull()!![0])
         assertEquals(2, hub.getCachedReconnectPackets().size)
     }
+
+    @Test
+    fun cachesSeparateCodecConfigAndIdrKeyframeForLateSubscribers() {
+        val hub = StreamHub()
+        val spsPps = byteArrayOf(0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE.toByte())
+        val idr = byteArrayOf(0, 0, 0, 1, 0x65, 0x88.toByte(), 0x84.toByte())
+        val pFrame = byteArrayOf(0, 0, 0, 1, 0x41, 0x9A.toByte(), 0x22)
+
+        hub.broadcastVideoFrame(spsPps, 1000L)
+        hub.broadcastVideoFrame(idr, 2000L)
+        hub.broadcastVideoFrame(pFrame, 3000L)
+
+        val packets = hub.getCachedReconnectPackets()
+        assertEquals(2, packets.size)
+        assertTrue(StreamHub.containsCodecConfigNalu(packets[0], offset = 9))
+        assertTrue(StreamHub.containsIdrNalu(packets[1], offset = 9))
+
+        val lateSub = hub.subscribe("late-player")
+        val first = lateSub.tryReceive().getOrNull()!!
+        val second = lateSub.tryReceive().getOrNull()!!
+        assertTrue(StreamHub.containsCodecConfigNalu(first, offset = 9))
+        assertTrue(StreamHub.containsIdrNalu(second, offset = 9))
+        assertNull(lateSub.tryReceive().getOrNull())
+    }
 }

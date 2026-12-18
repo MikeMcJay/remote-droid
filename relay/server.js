@@ -63,7 +63,7 @@ function notifyRelayState(room) {
   });
 }
 
-function containsCodecConfigNalu(annexB) {
+function containsNaluType(annexB, includeConfig, includeIdr) {
   let i = 0;
   while (i + 3 < annexB.length) {
     let scLen = 0;
@@ -80,7 +80,9 @@ function containsCodecConfigNalu(annexB) {
     }
     if (scLen > 0) {
       const naluType = annexB[i + scLen] & 0x1f;
-      if (naluType === 7 || naluType === 8) return true;
+      if ((includeConfig && (naluType === 7 || naluType === 8)) || (includeIdr && naluType === 5)) {
+        return true;
+      }
       i += scLen + 1;
     } else {
       i++;
@@ -89,30 +91,16 @@ function containsCodecConfigNalu(annexB) {
   return false;
 }
 
+function containsCodecConfigNalu(annexB) {
+  return containsNaluType(annexB, true, false);
+}
+
+function containsIdrNalu(annexB) {
+  return containsNaluType(annexB, false, true);
+}
+
 function containsIdrOrConfigNalu(annexB) {
-  let i = 0;
-  while (i + 3 < annexB.length) {
-    let scLen = 0;
-    if (
-      i + 4 < annexB.length &&
-      annexB[i] === 0 &&
-      annexB[i + 1] === 0 &&
-      annexB[i + 2] === 0 &&
-      annexB[i + 3] === 1
-    ) {
-      scLen = 4;
-    } else if (annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 1) {
-      scLen = 3;
-    }
-    if (scLen > 0) {
-      const naluType = annexB[i + scLen] & 0x1f;
-      if (naluType === 5 || naluType === 7 || naluType === 8) return true;
-      i += scLen + 1;
-    } else {
-      i++;
-    }
-  }
-  return false;
+  return containsNaluType(annexB, true, true);
 }
 
 const server = http.createServer((req, res) => {
@@ -181,6 +169,7 @@ function handlePublisher(ws, roomId) {
   room.publisher = ws;
   room.cachedConfig = null;
   room.cachedCodecFrame = null;
+  room.cachedKeyframeFrame = null;
   room.cachedStatus = null;
   console.log(`[room=${roomId}] Publisher connected (viewers=${room.viewers.size})`);
 
@@ -225,10 +214,18 @@ function handlePublisher(ws, roomId) {
       room.cachedStatus = buf;
     } else if (msgType === 0x02 && buf.length > 9) {
       const annexB = buf.subarray(9);
-      if (containsCodecConfigNalu(annexB)) {
+      const hasConfig = containsCodecConfigNalu(annexB);
+      const hasIdr = containsIdrNalu(annexB);
+      if (hasConfig) {
         room.cachedCodecFrame = buf;
+        if (!hasIdr) {
+          room.cachedKeyframeFrame = null;
+        }
       }
-      isImportant = containsIdrOrConfigNalu(annexB);
+      if (hasIdr) {
+        room.cachedKeyframeFrame = buf;
+      }
+      isImportant = hasConfig || hasIdr;
     }
 
     for (const viewer of room.viewers.values()) {
@@ -265,6 +262,9 @@ function handleViewer(ws, roomId) {
   if (room.cachedConfig) ws.send(room.cachedConfig, { binary: true });
   if (room.cachedStatus) ws.send(room.cachedStatus, { binary: true });
   if (room.cachedCodecFrame) ws.send(room.cachedCodecFrame, { binary: true });
+  if (room.cachedKeyframeFrame && room.cachedKeyframeFrame !== room.cachedCodecFrame) {
+    ws.send(room.cachedKeyframeFrame, { binary: true });
+  }
 
   sendJson(room.publisher, { type: "viewer-joined", viewerId });
   notifyRelayState(room);
